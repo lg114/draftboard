@@ -1,17 +1,11 @@
-"""
-Deterministic PPTX exporter (Step 2: Themes, Images, Speaker Notes & Auto-Fit).
+"""Deterministic PPTX exporter: geometry, measurement gate, themes, charts, diagrams."""
 
-All geometry is computed in points and converted to EMU only when writing.
-Before writing, every text box is measured with the real font files
-(draftboard.measure); any unrecoverable overflow, unbreakable word, missing
-glyph, or missing image blocks the export with slide/element IDs.
-Every text block is written as real, editable text (never a rendered image),
-and uploaded image assets are embedded natively with aspect-ratio preservation.
-"""
+from __future__ import annotations
 
 import io
 import pathlib
 import re
+import threading
 from typing import Optional
 
 from PIL import Image, ImageOps
@@ -29,46 +23,23 @@ from draftboard.measure import FontPair, load_fonts, measure_box
 from draftboard.models import Artifact, CanvasElement, Slide, SlideLayout, validate_ir
 from draftboard.themes import ThemeSpec, get_theme
 
-CANVAS_W_PT = 960
-CANVAS_H_PT = 540
+CANVAS_W_PT, CANVAS_H_PT = 960, 540
+FONT_LATIN, FONT_EA, TEXT_COLOR = "Calibri", "Microsoft YaHei", RGBColor(0x26, 0x26, 0x26)
 
-FONT_LATIN = "Calibri"
-FONT_EA = "Microsoft YaHei"
-TEXT_COLOR = RGBColor(0x26, 0x26, 0x26)
-
-# (x, y, w, h) in pt
-BOX_TITLE = (48, 28, 864, 72)
-BOX_BODY = (48, 122, 864, 364)
-BOX_COLUMN_LEFT = (48, 126, 412, 358)
-BOX_COLUMN_RIGHT = (500, 126, 412, 358)
-BOX_TEXT_IMAGE_LEFT = (48, 124, 388, 360)
-BOX_TEXT_IMAGE_RIGHT = (456, 120, 456, 372)
-BOX_COVER_TITLE = (48, 172, 864, 114)
-BOX_COVER_SUBTITLE = (48, 298, 820, 96)
-BOX_CLOSING_TITLE = (48, 168, 864, 72)
-BOX_CONCLUSION = (48, 250, 864, 176)
+BOX_TITLE, BOX_BODY = (48, 28, 864, 72), (48, 122, 864, 364)
+BOX_COLUMN_LEFT, BOX_COLUMN_RIGHT = (48, 126, 412, 358), (500, 126, 412, 358)
+BOX_TEXT_IMAGE_LEFT, BOX_TEXT_IMAGE_RIGHT = (48, 124, 388, 360), (456, 120, 456, 372)
+BOX_COVER_TITLE, BOX_COVER_SUBTITLE = (48, 172, 864, 114), (48, 298, 820, 96)
+BOX_CLOSING_TITLE, BOX_CONCLUSION = (48, 168, 864, 72), (48, 250, 864, 176)
 BOX_PAGE_NUMBER = (840, 504, 72, 22)
 
-# Phase-1 baseline styles (preserved for `default` unstyled theme)
-STYLE_TITLE = (24, 29, 0)
-STYLE_COVER_TITLE = (40, 46, 0)
-STYLE_BODY = (18, 22, 8)
-STYLE_BULLET = (18, 22, 6)
+STYLE_TITLE, STYLE_COVER_TITLE, STYLE_BODY, STYLE_BULLET = (24, 29, 0), (40, 46, 0), (18, 22, 8), (18, 22, 6)
+STUDIO_TITLE, STUDIO_COVER_TITLE, STUDIO_COVER_SUBTITLE = (28, 36, 0), (44, 52, 0), (20, 30, 8)
+STUDIO_CLOSING_TITLE, STUDIO_BODY, STUDIO_BULLET = (34, 42, 0), (20, 28, 10), (20, 28, 8)
 
-# Curated studio theme styles (richer hierarchy, auto-fit safe)
-STUDIO_TITLE = (28, 36, 0)
-STUDIO_COVER_TITLE = (44, 52, 0)
-STUDIO_COVER_SUBTITLE = (20, 30, 8)
-STUDIO_CLOSING_TITLE = (34, 42, 0)
-STUDIO_BODY = (20, 28, 10)
-STUDIO_BULLET = (20, 28, 8)
-
-# Controlled auto-fit step-down ladders (PRD 8.4: body >= 14pt, title >= 24pt)
-AUTO_FIT_COVER_TITLE = [(40, 46, 0), (34, 40, 0), (28, 34, 0)]
-AUTO_FIT_TITLE = [(24, 29, 0)]
+AUTO_FIT_COVER_TITLE, AUTO_FIT_TITLE = [(40, 46, 0), (34, 40, 0), (28, 34, 0)], [(24, 29, 0)]
 AUTO_FIT_BODY = [(18, 22, 8), (16, 20, 6), (14, 18, 5)]
 AUTO_FIT_BULLET = [(18, 22, 6), (16, 20, 5), (14, 18, 4)]
-
 STUDIO_AUTO_FIT_COVER_TITLE = [(44, 52, 0), (38, 45, 0), (32, 38, 0), (28, 34, 0)]
 STUDIO_AUTO_FIT_COVER_SUBTITLE = [(20, 30, 8), (18, 26, 6), (16, 22, 5)]
 STUDIO_AUTO_FIT_CLOSING_TITLE = [(34, 42, 0), (28, 35, 0), (24, 30, 0)]
@@ -76,361 +47,90 @@ STUDIO_AUTO_FIT_TITLE = [(28, 36, 0), (24, 30, 0)]
 STUDIO_AUTO_FIT_BODY = [(20, 28, 10), (18, 25, 8), (16, 22, 6), (14, 18, 5)]
 STUDIO_AUTO_FIT_BULLET = [(20, 28, 8), (18, 24, 6), (16, 21, 5), (14, 18, 4)]
 
-PAD_X_PT = 8
-PAD_Y_PT = 4
-BULLET_INDENT_PT = 14
-
-# Brand footer is one nowrap line.  Geometry is shared by measurement and write.
-FOOTER_SIZE_PT = 9
-FOOTER_LINE_PT = 12
-FOOTER_WIDTH_PT = 520
-FOOTER_HEIGHT_PT = 20
-FOOTER_Y_PT = 505
-FOOTER_X_PT = 48
-FOOTER_X_BESIDE_LOGO_PT = 128
-
-# Table cells use the same padding and type size the exporter writes.
-TABLE_PAD_X_PT = 8
-TABLE_PAD_Y_PT = 4
+PAD_X_PT, PAD_Y_PT, BULLET_INDENT_PT = 8, 4, 14
+CUSTOM_PAD_X_PT, CUSTOM_PAD_Y_PT, TABLE_PAD_X_PT, TABLE_PAD_Y_PT = 4, 2, 8, 4
+FOOTER_SIZE_PT, FOOTER_LINE_PT, FOOTER_WIDTH_PT, FOOTER_HEIGHT_PT = 9, 12, 520, 20
+FOOTER_Y_PT, FOOTER_X_PT, FOOTER_X_BESIDE_LOGO_PT = 505, 48, 128
 
 _IMAGE_STUB_RE = re.compile(r"^\[image:\s*(.+?)\s*\]$", re.IGNORECASE)
+_HEX_COLOR_RE = re.compile(r"^#?([0-9a-fA-F]{6})$")
+_NUMERIC_CELL_RE = re.compile(r"[+\-¥$€£]?\d[\d,.]*\s*[%倍×xX亿万kKmMbBms]*")
 _IMAGE_EXTS = (".png", ".jpg", ".jpeg")
 
+_BOX_BY_ROLE = {"subtitle": BOX_COVER_SUBTITLE, "conclusion": BOX_CONCLUSION, "column_left": BOX_COLUMN_LEFT, "column_right": BOX_COLUMN_RIGHT}
+_CHROME_LINES = {
+    SlideLayout.COVER: ((48, 146, 108, 146, "accent_rgb", 3.5),),
+    SlideLayout.CLOSING: ((452, 140, 508, 140, "accent_rgb", 3.0), (220, 444, 740, 444, "divider_rgb", 1.0)),
+    SlideLayout.TWO_COLUMN: (
+        (48, 104, 912, 104, "divider_rgb", 1.0), (48, 104, 108, 104, "accent_rgb", 2.5),
+        (480, 126, 480, 476, "divider_rgb", 1.0), (48, 120, 460, 120, "divider_rgb", 1.0), (500, 120, 912, 120, "divider_rgb", 1.0),
+    ),
+}
+_CONTENT_CHROME = ((48, 104, 912, 104, "divider_rgb", 1.0), (48, 104, 108, 104, "accent_rgb", 2.5))
+_THEME_HEX_ATTRS = {f"theme:{k}": f"{k}_hex" for k in ("bg", "cover_bg", "surface", "title", "cover_title", "body", "cover_body", "accent", "muted", "divider")}
+_ALIGN_MAP = {"center": PP_ALIGN.CENTER, "right": PP_ALIGN.RIGHT, "left": PP_ALIGN.LEFT}
+_CHART_TYPE_MAP = {
+    "bar": XL_CHART_TYPE.COLUMN_CLUSTERED, "stacked_bar": XL_CHART_TYPE.COLUMN_STACKED,
+    "hbar": XL_CHART_TYPE.BAR_CLUSTERED, "line": XL_CHART_TYPE.LINE_MARKERS, "donut": XL_CHART_TYPE.DOUGHNUT,
+}
 
-def _box_for(
-    layout: SlideLayout, role: str, *, decorative: bool = False
-) -> tuple[int, int, int, int]:
+_IMAGE_LOCK = threading.Lock()
+_IMAGE_SIZE_CACHE: dict[tuple[str, int, int], tuple[int, int]] = {}
+_COVER_BYTES_CACHE: dict[tuple[str, int, int, int, int], bytes] = {}
+
+
+_STYLES_MAP = {
+    (True, "title", SlideLayout.COVER): STUDIO_COVER_TITLE, (True, "title", SlideLayout.CLOSING): STUDIO_CLOSING_TITLE,
+    (True, "subtitle", None): STUDIO_COVER_SUBTITLE, (True, "bullet", None): STUDIO_BULLET, (True, "body", None): STUDIO_BODY,
+    (False, "title", SlideLayout.COVER): STYLE_COVER_TITLE, (False, "title", None): STYLE_TITLE,
+    (False, "bullet", None): STYLE_BULLET, (False, "body", None): STYLE_BODY,
+}
+_LADDERS_MAP = {
+    (True, "title", SlideLayout.COVER): STUDIO_AUTO_FIT_COVER_TITLE, (True, "title", SlideLayout.CLOSING): STUDIO_AUTO_FIT_CLOSING_TITLE,
+    (True, "title", None): STUDIO_AUTO_FIT_TITLE, (True, "subtitle", None): STUDIO_AUTO_FIT_COVER_SUBTITLE,
+    (True, "bullet", None): STUDIO_AUTO_FIT_BULLET, (True, "body", None): STUDIO_AUTO_FIT_BODY,
+    (False, "title", SlideLayout.COVER): AUTO_FIT_COVER_TITLE, (False, "title", None): AUTO_FIT_TITLE,
+    (False, "bullet", None): AUTO_FIT_BULLET, (False, "body", None): AUTO_FIT_BODY,
+}
+
+
+def _box_for(layout: SlideLayout, role: str, *, decorative: bool = False) -> tuple[int, int, int, int]:
     if role == "title":
-        if layout == SlideLayout.COVER:
-            return BOX_COVER_TITLE
-        if layout == SlideLayout.CLOSING and decorative:
-            return BOX_CLOSING_TITLE
-        return BOX_TITLE
-    if role == "subtitle":
-        return BOX_COVER_SUBTITLE
-    if role == "conclusion":
-        return BOX_CONCLUSION
-    if role == "column_left":
-        return BOX_COLUMN_LEFT
-    if role == "column_right":
-        return BOX_COLUMN_RIGHT
-    if layout == SlideLayout.TEXT_IMAGE:
-        if role == "image":
-            return BOX_TEXT_IMAGE_RIGHT
-        return BOX_TEXT_IMAGE_LEFT
-    return BOX_BODY
+        return BOX_COVER_TITLE if layout == SlideLayout.COVER else (BOX_CLOSING_TITLE if (layout == SlideLayout.CLOSING and decorative) else BOX_TITLE)
+    if role in _BOX_BY_ROLE:
+        return _BOX_BY_ROLE[role]
+    return (BOX_TEXT_IMAGE_RIGHT if role == "image" else BOX_TEXT_IMAGE_LEFT) if layout == SlideLayout.TEXT_IMAGE else BOX_BODY
 
 
-def _style_for(
-    layout: SlideLayout, role: str, *, decorative: bool = False
-) -> tuple[int, int, int]:
-    if decorative:
-        if role == "title":
-            if layout == SlideLayout.COVER:
-                return STUDIO_COVER_TITLE
-            if layout == SlideLayout.CLOSING:
-                return STUDIO_CLOSING_TITLE
-            return STUDIO_TITLE
-        if role == "subtitle":
-            return STUDIO_COVER_SUBTITLE
-        if role == "bullet":
-            return STUDIO_BULLET
-        return STUDIO_BODY
-
-    if role == "title":
-        return STYLE_COVER_TITLE if layout == SlideLayout.COVER else STYLE_TITLE
-    if role == "bullet":
-        return STYLE_BULLET
-    return STYLE_BODY
+def _style_candidates(layout: SlideLayout, role: str, auto_fit: bool, *, decorative: bool = False) -> list[tuple[int, int, int]]:
+    table = _LADDERS_MAP if auto_fit else _STYLES_MAP
+    val = table.get((decorative, role, layout)) or table.get((decorative, role, None)) or table[(decorative, "body", None)]
+    return val if auto_fit else [val]
 
 
-def _style_candidates(
-    layout: SlideLayout, role: str, auto_fit: bool, *, decorative: bool = False
-) -> list[tuple[int, int, int]]:
-    if not auto_fit:
-        return [_style_for(layout, role, decorative=decorative)]
-    if decorative:
-        if role == "title":
-            if layout == SlideLayout.COVER:
-                return STUDIO_AUTO_FIT_COVER_TITLE
-            if layout == SlideLayout.CLOSING:
-                return STUDIO_AUTO_FIT_CLOSING_TITLE
-            return STUDIO_AUTO_FIT_TITLE
-        if role == "subtitle":
-            return STUDIO_AUTO_FIT_COVER_SUBTITLE
-        if role == "bullet":
-            return STUDIO_AUTO_FIT_BULLET
-        return STUDIO_AUTO_FIT_BODY
-    if role == "title":
-        return AUTO_FIT_COVER_TITLE if layout == SlideLayout.COVER else AUTO_FIT_TITLE
-    if role == "bullet":
-        return AUTO_FIT_BULLET
-    return AUTO_FIT_BODY
+def _style_for(layout: SlideLayout, role: str, *, decorative: bool = False) -> tuple[int, int, int]:
+    return _style_candidates(layout, role, False, decorative=decorative)[0]
 
 
-def _resolve_image_path(
-    ref: str, assets_dir: pathlib.Path | None
-) -> pathlib.Path | None:
+def _resolve_image_path(ref: str, assets_dir: pathlib.Path | None) -> pathlib.Path | None:
     """Resolve an image reference (filename, asset stem, or [image: name] stub)."""
     cleaned = ref.strip()
     m = _IMAGE_STUB_RE.match(cleaned)
-    if m:
-        cleaned = m.group(1).strip()
+    cleaned = m.group(1).strip() if m else cleaned
     if not cleaned:
         return None
-
     direct = pathlib.Path(cleaned)
     if direct.is_absolute() and direct.is_file():
         return direct
-
     if assets_dir is None or not assets_dir.is_dir():
         return None
-
-    # Prevent path traversal; only match direct filenames/stems inside assets_dir.
     safe_name = pathlib.Path(cleaned).name
     if not safe_name or safe_name != cleaned:
         return None
-
     exact = assets_dir / safe_name
     if exact.is_file() and exact.suffix.lower() in _IMAGE_EXTS:
         return exact
-
-    for ext in _IMAGE_EXTS:
-        candidate = assets_dir / f"{safe_name}{ext}"
-        if candidate.is_file():
-            return candidate
-    return None
-
-
-def _set_ea_font(run) -> None:
-    rPr = run._r.get_or_add_rPr()
-    ea = rPr.find(qn("a:ea"))
-    if ea is None:
-        ea = rPr.makeelement(qn("a:ea"), {})
-        rPr.append(ea)
-    ea.set("typeface", FONT_EA)
-
-
-def _fill_paragraph(
-    paragraph,
-    text: str,
-    size_pt: int,
-    line_pt: int,
-    color_rgb: RGBColor,
-    bold: bool = False,
-) -> None:
-    paragraph.line_spacing = Pt(line_pt)
-    lines = text.split("\n")
-    for i, line in enumerate(lines):
-        if i > 0:
-            paragraph.add_line_break()
-        run = paragraph.add_run()
-        run.text = line
-        run.font.size = Pt(size_pt)
-        run.font.name = FONT_LATIN
-        run.font.color.rgb = color_rgb
-        if bold:
-            run.font.bold = True
-        _set_ea_font(run)
-
-
-def _add_bullet_char(paragraph, accent_hex: str | None = None) -> None:
-    pPr = paragraph._p.get_or_add_pPr()
-    pPr.set("marL", str(int(Pt(BULLET_INDENT_PT))))
-    pPr.set("indent", str(-int(Pt(BULLET_INDENT_PT))))
-    if accent_hex:
-        bu_clr = pPr.makeelement(qn("a:buClr"), {})
-        srgb = pPr.makeelement(qn("a:srgbClr"), {"val": accent_hex.lstrip("#").upper()})
-        bu_clr.append(srgb)
-        pPr.append(bu_clr)
-    bu_char = pPr.makeelement(qn("a:buChar"), {"char": "•"})
-    pPr.append(bu_char)
-
-
-def _add_line(
-    pptx_slide,
-    x1_pt: float,
-    y1_pt: float,
-    x2_pt: float,
-    y2_pt: float,
-    color_rgb: RGBColor,
-    width_pt: float = 1.5,
-) -> None:
-    """Add a crisp, shadow-free connector line (has_text_frame is False)."""
-    line = pptx_slide.shapes.add_connector(
-        MSO_CONNECTOR.STRAIGHT, Pt(x1_pt), Pt(y1_pt), Pt(x2_pt), Pt(y2_pt)
-    )
-    line.line.color.rgb = color_rgb
-    line.line.width = Pt(width_pt)
-    line.shadow.inherit = False
-    # Strip default theme effectRef shadow on connector style if present
-    style_el = line._element.find(qn("p:style"))
-    if style_el is not None:
-        effect_ref = style_el.find(qn("a:effectRef"))
-        if effect_ref is not None:
-            effect_ref.set("idx", "0")
-
-
-def _apply_theme_chrome(
-    pptx_slide,
-    layout: SlideLayout,
-    theme: ThemeSpec,
-    slide_index: int,
-    total_slides: int,
-) -> None:
-    """Apply restrained Apple Keynote / editorial background, hairlines, and page numbers."""
-    is_hero = layout in (SlideLayout.COVER, SlideLayout.CLOSING)
-
-    if theme.id != "default":
-        bg_fill = pptx_slide.background.fill
-        bg_fill.solid()
-        bg_fill.fore_color.rgb = theme.cover_bg_rgb if is_hero else theme.bg_rgb
-
-    if theme.decorative:
-        if layout == SlideLayout.COVER:
-            # Clean Keynote editorial top-left accent bar
-            _add_line(pptx_slide, 48, 146, 108, 146, theme.accent_rgb, width_pt=3.5)
-        elif layout == SlideLayout.CLOSING:
-            # Centered minimal accent rule above closing title + bottom hairline
-            _add_line(pptx_slide, 452, 140, 508, 140, theme.accent_rgb, width_pt=3.0)
-            _add_line(pptx_slide, 220, 444, 740, 444, theme.divider_rgb, width_pt=1.0)
-        else:
-            # Full-width hairline with crisp left accent segment under title
-            _add_line(pptx_slide, 48, 104, 912, 104, theme.divider_rgb, width_pt=1.0)
-            _add_line(pptx_slide, 48, 104, 108, 104, theme.accent_rgb, width_pt=2.5)
-            if layout == SlideLayout.TWO_COLUMN:
-                _add_line(pptx_slide, 480, 126, 480, 476, theme.divider_rgb, width_pt=1.0)
-                _add_line(pptx_slide, 48, 120, 460, 120, theme.divider_rgb, width_pt=1.0)
-                _add_line(pptx_slide, 500, 120, 912, 120, theme.divider_rgb, width_pt=1.0)
-
-    if theme.show_page_number and layout != SlideLayout.COVER:
-        x, y, w, h = BOX_PAGE_NUMBER
-        box = pptx_slide.shapes.add_textbox(Pt(x), Pt(y), Pt(w), Pt(h))
-        tf = box.text_frame
-        tf.word_wrap = False
-        tf.auto_size = MSO_AUTO_SIZE.NONE
-        tf.margin_left = Pt(0)
-        tf.margin_right = Pt(0)
-        tf.margin_top = Pt(0)
-        tf.margin_bottom = Pt(0)
-        p = tf.paragraphs[0]
-        p.alignment = PP_ALIGN.RIGHT
-        run = p.add_run()
-        run.text = f"{slide_index + 1:02d} / {total_slides:02d}"
-        run.font.size = Pt(10)
-        run.font.name = FONT_LATIN
-        run.font.color.rgb = theme.muted_rgb
-        _set_ea_font(run)
-
-
-def _text_color_for(layout: SlideLayout, role: str, theme: ThemeSpec) -> RGBColor:
-    is_hero = layout in (SlideLayout.COVER, SlideLayout.CLOSING)
-    if role == "title":
-        return theme.cover_title_rgb if is_hero else theme.title_rgb
-    return theme.cover_body_rgb if is_hero else theme.body_rgb
-
-
-def _add_textbox(
-    pptx_slide,
-    layout: SlideLayout,
-    role: str,
-    texts: list[str],
-    style: tuple[int, int, int],
-    theme: ThemeSpec,
-) -> None:
-    x, y, w, h = _box_for(layout, role, decorative=theme.decorative)
-    size_pt, line_pt, space_after_pt = style
-    if layout == SlideLayout.COVER:
-        centered = not theme.left_aligned_cover
-    else:
-        centered = layout == SlideLayout.CLOSING
-    color_rgb = _text_color_for(layout, role, theme)
-    is_bold = role == "title" and theme.bold_title
-
-    box = pptx_slide.shapes.add_textbox(Pt(x), Pt(y), Pt(w), Pt(h))
-    tf = box.text_frame
-    tf.word_wrap = True
-    tf.auto_size = MSO_AUTO_SIZE.NONE
-    tf.vertical_anchor = MSO_ANCHOR.TOP
-    tf.margin_left = Pt(PAD_X_PT)
-    tf.margin_right = Pt(PAD_X_PT)
-    tf.margin_top = Pt(PAD_Y_PT)
-    tf.margin_bottom = Pt(PAD_Y_PT)
-
-    for i, text in enumerate(texts):
-        paragraph = tf.paragraphs[0] if i == 0 else tf.add_paragraph()
-        paragraph.alignment = PP_ALIGN.CENTER if centered else PP_ALIGN.LEFT
-        paragraph.space_after = Pt(space_after_pt)
-        _fill_paragraph(paragraph, text, size_pt, line_pt, color_rgb, bold=is_bold)
-        if role == "bullet":
-            _add_bullet_char(
-                paragraph,
-                accent_hex=theme.accent_hex if theme.decorative else None,
-            )
-
-
-def _add_picture_contain(
-    pptx_slide,
-    img_path: pathlib.Path,
-    box_pt: tuple[int, int, int, int],
-) -> None:
-    """Place an image inside box_pt preserving its aspect ratio (contain)."""
-    bx, by, bw, bh = box_pt
-    with Image.open(img_path) as im:
-        img_w, img_h = im.size
-    if img_w <= 0 or img_h <= 0:
-        raise ValueError(f"Image '{img_path.name}' has invalid dimensions.")
-    scale = min(bw / img_w, bh / img_h)
-    draw_w = round(img_w * scale, 6)
-    draw_h = round(img_h * scale, 6)
-    left = bx + (bw - draw_w) / 2.0
-    top = by + (bh - draw_h) / 2.0
-    pptx_slide.shapes.add_picture(
-        str(img_path), Pt(left), Pt(top), width=Pt(draw_w), height=Pt(draw_h)
-    )
-
-
-def _group_boxes(slide) -> list[tuple[str, list[tuple[str, str]]]]:
-    """Return (role, [(element_id, content)]) per box, in IR order."""
-    groups: dict[str, list[tuple[str, str]]] = {}
-    for el in slide.elements:
-        groups.setdefault(el.type, []).append((el.element_id, el.content))
-    return list(groups.items())
-
-
-_HEX_COLOR_RE = re.compile(r"^#?([0-9a-fA-F]{6})$")
-CUSTOM_PAD_X_PT = 4
-CUSTOM_PAD_Y_PT = 2
-
-
-def resolve_canvas_hex(
-    spec: Optional[str], theme: ThemeSpec, fallback_hex: str
-) -> Optional[str]:
-    """Resolve a 'theme:*' semantic color token or '#RRGGBB' hex to '#RRGGBB' (or None for transparent)."""
-    raw = (spec or "").strip()
-    if not raw:
-        return fallback_hex
-    low = raw.lower()
-    if low in ("transparent", "none"):
-        return None
-    theme_map = {
-        "theme:bg": theme.bg_hex,
-        "theme:cover_bg": theme.cover_bg_hex,
-        "theme:surface": theme.surface_hex,
-        "theme:title": theme.title_hex,
-        "theme:cover_title": theme.cover_title_hex,
-        "theme:body": theme.body_hex,
-        "theme:cover_body": theme.cover_body_hex,
-        "theme:accent": theme.accent_hex,
-        "theme:muted": theme.muted_hex,
-        "theme:divider": theme.divider_hex,
-    }
-    if low in theme_map:
-        return theme_map[low]
-    m = _HEX_COLOR_RE.fullmatch(raw)
-    if m:
-        return f"#{m.group(1).upper()}"
-    return fallback_hex
+    return next((assets_dir / f"{safe_name}{ext}" for ext in _IMAGE_EXTS if (assets_dir / f"{safe_name}{ext}").is_file()), None)
 
 
 def _hex_to_rgb(hex_str: str) -> RGBColor:
@@ -438,1135 +138,525 @@ def _hex_to_rgb(hex_str: str) -> RGBColor:
     return RGBColor(int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16))
 
 
-def _measure_custom_slide(
-    slide: Slide,
-    fonts: FontPair,
-    auto_fit: bool,
-    resolved: dict[tuple[str, str], tuple[int, int, int]],
-    errors: list[str],
-) -> None:
-    """Validate bounds, text overflow, and text-vs-text overlap on a freeform custom slide."""
-    elements = slide.custom_elements or []
-    text_boxes: list[tuple[str, float, float, float, float]] = []
-
-    for el in elements:
-        if el.kind == "line":
-            x2 = el.x + el.w
-            y2 = el.y + el.h
-            if (
-                el.x < -2
-                or el.y < -2
-                or el.x > CANVAS_W_PT + 2
-                or el.y > CANVAS_H_PT + 2
-                or x2 < -2
-                or y2 < -2
-                or x2 > CANVAS_W_PT + 2
-                or y2 > CANVAS_H_PT + 2
-            ):
-                errors.append(
-                    f"Slide '{slide.slide_id}', element '{el.id}': "
-                    f"[OUT_OF_BOUNDS] Line endpoints ({el.x:.0f},{el.y:.0f})-({x2:.0f},{y2:.0f}) exceed 960x540 canvas."
-                )
-            continue
-
-        if el.w <= 0 or el.h <= 0:
-            errors.append(
-                f"Slide '{slide.slide_id}', element '{el.id}': "
-                f"[OUT_OF_BOUNDS] Width and height must be positive (got {el.w}x{el.h})."
-            )
-            continue
-
-        if (
-            el.x < -2
-            or el.y < -2
-            or el.x + el.w > CANVAS_W_PT + 2
-            or el.y + el.h > CANVAS_H_PT + 2
-        ):
-            errors.append(
-                f"Slide '{slide.slide_id}', element '{el.id}': "
-                f"[OUT_OF_BOUNDS] Box ({el.x:.0f},{el.y:.0f},{el.w:.0f}x{el.h:.0f}) exceeds 960x540 canvas."
-            )
-            continue
-
-        if el.kind == "text":
-            text_boxes.append((el.id, el.x, el.y, el.x + el.w, el.y + el.h))
-            content = (el.text or "").strip()
-            base_size = int(el.font_size or 18)
-            raw_lh = el.line_height
-            if raw_lh is None or raw_lh <= 0:
-                computed_lh = base_size * 1.35
-            elif raw_lh <= 4.0:
-                # Treat CSS-style multipliers (e.g. 1.2, 1.5) as multiples of font_size
-                computed_lh = base_size * raw_lh
-            else:
-                computed_lh = raw_lh
-            base_line = max(int(round(base_size * 1.15)), int(round(computed_lh)))
-            if not content:
-                resolved[(slide.slide_id, f"custom:{el.id}")] = (base_size, base_line, 0)
-                continue
-
-            if auto_fit:
-                candidates = []
-                for step in (0, 2, 4):
-                    sz = max(12, base_size - step)
-                    ln = max(sz + 3, int(round(sz * (base_line / max(1, base_size)))))
-                    pair = (sz, ln, 0)
-                    if pair not in candidates:
-                        candidates.append(pair)
-            else:
-                candidates = [(base_size, base_line, 0)]
-
-            chosen = None
-            last_m = None
-            for cand in candidates:
-                sz, ln, sp = cand
-                m = measure_box(
-                    [content],
-                    fonts=fonts,
-                    width_pt=el.w,
-                    height_pt=el.h,
-                    size_pt=sz,
-                    line_pt=ln,
-                    space_after_pt=sp,
-                    pad_x_pt=CUSTOM_PAD_X_PT,
-                    pad_y_pt=CUSTOM_PAD_Y_PT,
-                )
-                last_m = m
-                if m.fits and not m.issues:
-                    chosen = cand
-                    break
-
-            if chosen is not None:
-                resolved[(slide.slide_id, f"custom:{el.id}")] = chosen
-            else:
-                assert last_m is not None
-                for para in last_m.paragraphs:
-                    for iss in para.issues:
-                        errors.append(
-                            f"Slide '{slide.slide_id}', element '{el.id}': "
-                            f"[{iss.code}] {iss.message}"
-                        )
-                if not last_m.fits:
-                    errors.append(
-                        f"Slide '{slide.slide_id}', element '{el.id}': "
-                        f"[OVERFLOW] needs {last_m.required_height_pt:.1f}pt "
-                        f"(+8% margin) but box height is {el.h:.0f}pt."
-                    )
-
-        elif el.kind == "table":
-            headers = el.headers or []
-            rows = el.rows or []
-            if not headers and not rows:
-                errors.append(
-                    f"Slide '{slide.slide_id}', element '{el.id}': "
-                    "[INVALID_TABLE] Table requires non-empty headers or rows."
-                )
-                continue
-            col_count = len(headers) if headers else max((len(r) for r in rows), default=0)
-            if col_count < 1 or col_count > 8:
-                errors.append(
-                    f"Slide '{slide.slide_id}', element '{el.id}': "
-                    f"[INVALID_TABLE] Column count must be 1..8 (got {col_count})."
-                )
-                continue
-            total_rows = (1 if headers else 0) + len(rows)
-            if total_rows > 13:
-                errors.append(
-                    f"Slide '{slide.slide_id}', element '{el.id}': "
-                    f"[OVERFLOW] Table has {total_rows} rows (max 13 including header)."
-                )
-                continue
-            if el.w < 160 or el.h < 60:
-                errors.append(
-                    f"Slide '{slide.slide_id}', element '{el.id}': "
-                    f"[OVERFLOW] Table box {el.w:.0f}x{el.h:.0f}pt is too small (min 160x60pt)."
-                )
-                continue
-            row_h = el.h / max(1, total_rows)
-            if row_h < 20:
-                errors.append(
-                    f"Slide '{slide.slide_id}', element '{el.id}': "
-                    f"[OVERFLOW] Table row height {row_h:.1f}pt is too cramped for {total_rows} rows (need >=20pt/row; increase height h or reduce rows)."
-                )
-                continue
-            _measure_table_cells(slide, el, fonts, errors)
-            text_boxes.append((el.id, el.x, el.y, el.x + el.w, el.y + el.h))
-
-        elif el.kind == "chart":
-            cats = el.chart_categories or []
-            series_list = el.chart_series or []
-            if el.chart_type not in ("bar", "stacked_bar", "hbar", "line", "donut"):
-                errors.append(
-                    f"Slide '{slide.slide_id}', element '{el.id}': "
-                    f"[INVALID_CHART] chart_type must be one of bar/stacked_bar/hbar/line/donut (got {el.chart_type!r})."
-                )
-                continue
-            if not cats or len(cats) > 12:
-                errors.append(
-                    f"Slide '{slide.slide_id}', element '{el.id}': "
-                    f"[INVALID_CHART] chart_categories must have 1..12 items (got {len(cats)})."
-                )
-                continue
-            if not series_list or len(series_list) > 5:
-                errors.append(
-                    f"Slide '{slide.slide_id}', element '{el.id}': "
-                    f"[INVALID_CHART] chart_series must have 1..5 series (got {len(series_list)})."
-                )
-                continue
-            bad_len = False
-            for s in series_list:
-                if len(s.values) != len(cats):
-                    errors.append(
-                        f"Slide '{slide.slide_id}', element '{el.id}': "
-                        f"[INVALID_CHART] Series '{s.name}' has {len(s.values)} values, expected {len(cats)} to match chart_categories."
-                    )
-                    bad_len = True
-            if bad_len:
-                continue
-            if el.w < 180 or el.h < 120:
-                errors.append(
-                    f"Slide '{slide.slide_id}', element '{el.id}': "
-                    f"[OVERFLOW] Chart box {el.w:.0f}x{el.h:.0f}pt is too small (min 180x120pt)."
-                )
-                continue
-            text_boxes.append((el.id, el.x, el.y, el.x + el.w, el.y + el.h))
-
-        elif el.kind == "diagram":
-            dtype = el.diagram_type or "timeline"
-            steps = el.diagram_steps or []
-            if dtype not in ("timeline", "process"):
-                errors.append(
-                    f"Slide '{slide.slide_id}', element '{el.id}': "
-                    f"[INVALID_DIAGRAM] diagram_type must be timeline or process (got {el.diagram_type!r})."
-                )
-                continue
-            if len(steps) < 2 or len(steps) > 6:
-                errors.append(
-                    f"Slide '{slide.slide_id}', element '{el.id}': "
-                    f"[INVALID_DIAGRAM] diagram_steps must have 2..6 items (got {len(steps)})."
-                )
-                continue
-            empty_titles = [idx + 1 for idx, st in enumerate(steps) if not (st.title or "").strip()]
-            if empty_titles:
-                errors.append(
-                    f"Slide '{slide.slide_id}', element '{el.id}': "
-                    f"[INVALID_DIAGRAM] Step(s) {empty_titles} must have a non-empty title."
-                )
-                continue
-            min_w = 480 if len(steps) >= 5 else 320
-            if el.w < min_w or el.h < 120:
-                errors.append(
-                    f"Slide '{slide.slide_id}', element '{el.id}': "
-                    f"[OVERFLOW] Diagram box {el.w:.0f}x{el.h:.0f}pt is too small for {len(steps)} steps (min {min_w}x120pt)."
-                )
-                continue
-            text_boxes.append((el.id, el.x, el.y, el.x + el.w, el.y + el.h))
-
-    # Check pairwise content-vs-content overlap (text/table/chart with 2pt tolerance)
-    for i in range(len(text_boxes)):
-        id_a, ax1, ay1, ax2, ay2 = text_boxes[i]
-        for j in range(i + 1, len(text_boxes)):
-            id_b, bx1, by1, bx2, by2 = text_boxes[j]
-            if (ax1 + 2 < bx2 - 2) and (ax2 - 2 > bx1 + 2) and (ay1 + 2 < by2 - 2) and (ay2 - 2 > by1 + 2):
-                errors.append(
-                    f"Slide '{slide.slide_id}': [OVERLAP] Content elements '{id_a}' and '{id_b}' overlap."
-                )
+def resolve_canvas_hex(spec: Optional[str], theme: ThemeSpec, fallback_hex: str) -> Optional[str]:
+    """Resolve a 'theme:*' semantic color token or '#RRGGBB' hex to '#RRGGBB' (or None)."""
+    raw = (spec or "").strip()
+    if not raw:
+        return fallback_hex
+    low = raw.lower()
+    if low in ("transparent", "none"):
+        return None
+    if low in _THEME_HEX_ATTRS:
+        return getattr(theme, _THEME_HEX_ATTRS[low])
+    m = _HEX_COLOR_RE.fullmatch(raw)
+    return f"#{m.group(1).upper()}" if m else fallback_hex
 
 
-def _export_custom_slide(
-    pptx_slide,
-    slide: Slide,
-    theme: ThemeSpec,
-    resolved_styles: dict[tuple[str, str], tuple[int, int, int]],
-    resolved_images: dict[tuple[str, str], pathlib.Path],
-) -> None:
-    """Write native editable PPTX shapes for a freeform custom slide."""
-    bg_hex = resolve_canvas_hex(slide.custom_bg, theme, theme.bg_hex) or theme.bg_hex
-    bg_fill = pptx_slide.background.fill
-    bg_fill.solid()
-    bg_fill.fore_color.rgb = _hex_to_rgb(bg_hex)
-
-    for el in slide.custom_elements or []:
-        if el.kind == "card":
-            radius = float(el.radius if el.radius is not None else 12.0)
-            shape_type = (
-                MSO_SHAPE.ROUNDED_RECTANGLE if radius > 0 else MSO_SHAPE.RECTANGLE
-            )
-            shape = pptx_slide.shapes.add_shape(
-                shape_type, Pt(el.x), Pt(el.y), Pt(el.w), Pt(el.h)
-            )
-            shape.shadow.inherit = False
-            style_el = shape._element.find(qn("p:style"))
-            if style_el is not None:
-                effect_ref = style_el.find(qn("a:effectRef"))
-                if effect_ref is not None:
-                    effect_ref.set("idx", "0")
-            if radius > 0 and min(el.w, el.h) > 0:
-                try:
-                    shape.adjustments[0] = min(0.5, radius / min(el.w, el.h))
-                except Exception:
-                    pass
-            fill_hex = resolve_canvas_hex(el.fill, theme, theme.surface_hex)
-            if fill_hex:
-                shape.fill.solid()
-                shape.fill.fore_color.rgb = _hex_to_rgb(fill_hex)
-            else:
-                shape.fill.background()
-            border_hex = (
-                resolve_canvas_hex(el.border_color, theme, theme.divider_hex)
-                if el.border_color
-                else None
-            )
-            bw = float(el.border_width if el.border_width is not None else (1.0 if border_hex else 0.0))
-            if border_hex and bw > 0:
-                shape.line.color.rgb = _hex_to_rgb(border_hex)
-                shape.line.width = Pt(bw)
-            else:
-                shape.line.fill.background()
-
-        elif el.kind == "line":
-            col_hex = resolve_canvas_hex(el.color, theme, theme.divider_hex) or theme.divider_hex
-            lw = float(el.line_width if el.line_width is not None else 1.5)
-            _add_line(
-                pptx_slide,
-                el.x,
-                el.y,
-                el.x + el.w,
-                el.y + el.h,
-                _hex_to_rgb(col_hex),
-                width_pt=lw,
-            )
-
-        elif el.kind == "image":
-            img_path = resolved_images.get((slide.slide_id, f"custom:{el.id}"))
-            if not img_path:
-                continue
-            if el.fit == "cover":
-                with Image.open(img_path) as im:
-                    rgb_im = im.convert("RGBA") if im.mode in ("RGBA", "P") else im.convert("RGB")
-                    tw = max(2, int(round(el.w * 2)))
-                    th = max(2, int(round(el.h * 2)))
-                    cropped = ImageOps.fit(rgb_im, (tw, th), method=Image.Resampling.LANCZOS)
-                    buf = io.BytesIO()
-                    cropped.save(buf, format="PNG")
-                    buf.seek(0)
-                    pptx_slide.shapes.add_picture(
-                        buf, Pt(el.x), Pt(el.y), width=Pt(el.w), height=Pt(el.h)
-                    )
-            else:
-                _add_picture_contain(pptx_slide, img_path, (el.x, el.y, el.w, el.h))
-
-        elif el.kind == "text":
-            content = el.text or ""
-            size_pt, line_pt, _ = resolved_styles.get(
-                (slide.slide_id, f"custom:{el.id}"),
-                (int(el.font_size or 18), int(round((el.font_size or 18) * 1.35)), 0),
-            )
-            col_hex = resolve_canvas_hex(el.color, theme, theme.body_hex) or theme.body_hex
-            box = pptx_slide.shapes.add_textbox(Pt(el.x), Pt(el.y), Pt(el.w), Pt(el.h))
-            tf = box.text_frame
-            tf.word_wrap = True
-            tf.auto_size = MSO_AUTO_SIZE.NONE
-            tf.vertical_anchor = MSO_ANCHOR.TOP
-            tf.margin_left = Pt(CUSTOM_PAD_X_PT)
-            tf.margin_right = Pt(CUSTOM_PAD_X_PT)
-            tf.margin_top = Pt(CUSTOM_PAD_Y_PT)
-            tf.margin_bottom = Pt(CUSTOM_PAD_Y_PT)
-
-            p = tf.paragraphs[0]
-            if el.align == "center":
-                p.alignment = PP_ALIGN.CENTER
-            elif el.align == "right":
-                p.alignment = PP_ALIGN.RIGHT
-            else:
-                p.alignment = PP_ALIGN.LEFT
-
-            _fill_paragraph(
-                p,
-                content,
-                size_pt,
-                line_pt,
-                _hex_to_rgb(col_hex),
-                bold=bool(el.bold),
-            )
-
-        elif el.kind == "table":
-            _export_custom_table(pptx_slide, el, theme, bg_hex)
-
-        elif el.kind == "chart":
-            _export_custom_chart(pptx_slide, el, theme)
-
-        elif el.kind == "diagram":
-            _export_custom_diagram(pptx_slide, el, theme, bg_hex)
-
-
-def _set_table_cell_borders(
-    cell,
-    border_hex: str,
-    *,
-    bottom_pt: float = 0.75,
-    top_pt: float = 0.0,
-) -> None:
-    """Apply clean Swiss editorial horizontal hairlines and suppress vertical clutter."""
-    tcPr = cell._tc.get_or_add_tcPr()
-    for tag in ("a:lnL", "a:lnR", "a:lnT", "a:lnB"):
-        existing = tcPr.find(qn(tag))
-        if existing is not None:
-            tcPr.remove(existing)
-
-    hex_val = border_hex.lstrip("#").upper()
-
-    def _make_ln(tag_name: str, width_pt: float) -> OxmlElement:
-        ln = OxmlElement(tag_name)
-        if width_pt <= 0:
-            ln.append(OxmlElement("a:noFill"))
-        else:
-            ln.set("w", str(int(Pt(width_pt))))
-            ln.set("cap", "flat")
-            solid = OxmlElement("a:solidFill")
-            srgb = OxmlElement("a:srgbClr")
-            srgb.set("val", hex_val)
-            solid.append(srgb)
-            ln.append(solid)
-        return ln
-
-    tcPr.append(_make_ln("a:lnL", 0))
-    tcPr.append(_make_ln("a:lnR", 0))
-    tcPr.append(_make_ln("a:lnT", top_pt))
-    tcPr.append(_make_ln("a:lnB", bottom_pt))
-
-
-def _table_grid(el: CanvasElement) -> tuple[list[tuple[bool, list[str]]], int]:
-    """Cell text exactly as written: stripped, padded to the column count.
-
-    Returns ``(rows, col_count)``.  Rows are ``(is_header, cells)``.  There
-    is no cell merge.
-    """
-    headers = list(el.headers or [])
-    body_rows = [list(r) for r in (el.rows or [])]
-    col_count = len(headers) if headers else max((len(r) for r in body_rows), default=0)
-    rows: list[tuple[bool, list[str]]] = []
-    if col_count < 1:
-        return rows, 0
-    if headers:
-        rows.append(
-            (True, [str(v or "").strip() for v in (headers + [""] * col_count)[:col_count]])
-        )
-    for row in body_rows:
-        rows.append(
-            (False, [str(v or "").strip() for v in (row + [""] * col_count)[:col_count]])
-        )
-    return rows, col_count
-
-
-def _table_type_size(font_size: int) -> tuple[int, int]:
-    """Font size and line spacing used when a table cell is written."""
-    line_pt = max(font_size + 3, int(round(font_size * 1.25)))
-    return font_size, line_pt
-
-
-def _measure_table_cells(slide: Slide, el: CanvasElement, fonts: FontPair, errors: list[str]) -> None:
-    """Measure each cell in its own column, not across the whole table."""
-    rows, col_count = _table_grid(el)
-    if col_count < 1 or not rows:
-        return
-    col_w = el.w / col_count
-    row_h = el.h / len(rows)
-    size_pt, line_pt = _table_type_size(int(el.table_font_size or 14))
-    for r_idx, (_, cells) in enumerate(rows):
-        for c_idx, text in enumerate(cells):
-            measured = measure_box(
-                [text],
-                fonts=fonts,
-                width_pt=col_w,
-                height_pt=row_h,
-                size_pt=size_pt,
-                line_pt=line_pt,
-                space_after_pt=0,
-                pad_x_pt=TABLE_PAD_X_PT,
-                pad_y_pt=TABLE_PAD_Y_PT,
-            )
-            loc = f"r{r_idx + 1}c{c_idx + 1}"
-            for para in measured.paragraphs:
-                for issue in para.issues:
-                    errors.append(
-                        f"Slide '{slide.slide_id}', element '{el.id}', cell {loc}: "
-                        f"[{issue.code}] {issue.message}"
-                    )
-            if not measured.fits:
-                errors.append(
-                    f"Slide '{slide.slide_id}', element '{el.id}', cell {loc}: "
-                    f"[OVERFLOW] needs {measured.required_height_pt:.1f}pt "
-                    f"(+8% margin) but row height is {row_h:.1f}pt."
-                )
-
-
-def _footer_applies(slide: Slide) -> bool:
-    return not (slide.layout == SlideLayout.COVER and not slide.custom_elements)
-
-
-def _measure_brand_footer(
-    slide: Slide,
-    fonts: FontPair,
-    brand: dict | None,
-    errors: list[str],
-) -> None:
-    """Measure the single nowrap footer line against the box that is written."""
-    if not brand or not isinstance(brand, dict) or not _footer_applies(slide):
-        return
-    footer_text = (brand.get("footer_text") or "").strip()
-    if not footer_text:
-        return
-    measured = measure_box(
-        [footer_text],
-        fonts=fonts,
-        width_pt=FOOTER_WIDTH_PT,
-        height_pt=FOOTER_HEIGHT_PT,
-        size_pt=FOOTER_SIZE_PT,
-        line_pt=FOOTER_LINE_PT,
-        space_after_pt=0,
-        pad_x_pt=0,
-        pad_y_pt=0,
-        wrap=False,
-    )
-    for para in measured.paragraphs:
-        for issue in para.issues:
-            errors.append(
-                f"Slide '{slide.slide_id}', element 'brand-footer': "
-                f"[{issue.code}] {issue.message}"
-            )
-    if not measured.fits:
-        errors.append(
-            f"Slide '{slide.slide_id}', element 'brand-footer': "
-            f"[OVERFLOW] needs {measured.required_height_pt:.1f}pt "
-            f"(+8% margin) but box height is {FOOTER_HEIGHT_PT}pt."
-        )
-
-
-def _export_custom_table(
-    pptx_slide,
-    el: CanvasElement,
-    theme: ThemeSpec,
-    slide_bg_hex: str,
-) -> None:
-    """Write a native editable PowerPoint table with editorial theme styling."""
-    headers = list(el.headers or [])
-    rows, col_count = _table_grid(el)
-    if col_count < 1 or not rows:
-        return
-    all_rows = rows
-    row_count = len(all_rows)
-
-    graphic = pptx_slide.shapes.add_table(
-        row_count, col_count, Pt(el.x), Pt(el.y), Pt(el.w), Pt(el.h)
-    )
-    tbl = graphic.table
-
-    # Neutralize default PowerPoint blue banded theme style
-    tblPr = tbl._tbl.tblPr
-    if tblPr is not None:
-        tblPr.set("firstRow", "0")
-        tblPr.set("bandRow", "0")
-
-    col_w = Pt(el.w / col_count)
-    for col in tbl.columns:
-        col.width = col_w
-    row_h = Pt(el.h / row_count)
-    for row in tbl.rows:
-        row.height = row_h
-
-    font_size, line_pt = _table_type_size(int(el.table_font_size or 14))
-    header_fill_hex = resolve_canvas_hex(el.header_fill, theme, theme.surface_hex) or theme.surface_hex
-    header_col_hex = resolve_canvas_hex(el.header_color, theme, theme.title_hex) or theme.title_hex
-    cell_col_hex = resolve_canvas_hex(el.cell_color, theme, theme.body_hex) or theme.body_hex
-    stripe_hex = resolve_canvas_hex(el.stripe_fill, theme, theme.surface_hex)
-    divider_hex = theme.divider_hex
-
-    for r_idx, (is_header, cells_text) in enumerate(all_rows):
-        for c_idx, raw_val in enumerate(cells_text):
-            cell = tbl.cell(r_idx, c_idx)
-            cell.vertical_anchor = MSO_ANCHOR.MIDDLE
-            cell.margin_left = Pt(TABLE_PAD_X_PT)
-            cell.margin_right = Pt(TABLE_PAD_X_PT)
-            cell.margin_top = Pt(TABLE_PAD_Y_PT)
-            cell.margin_bottom = Pt(TABLE_PAD_Y_PT)
-
-            if is_header:
-                cell.fill.solid()
-                cell.fill.fore_color.rgb = _hex_to_rgb(header_fill_hex)
-                _set_table_cell_borders(cell, divider_hex, bottom_pt=1.25, top_pt=0.75)
-                text_hex = header_col_hex
-                is_bold = True
-            else:
-                data_idx = r_idx - (1 if headers else 0)
-                fill_hex = stripe_hex if (data_idx % 2 == 1 and stripe_hex) else slide_bg_hex
-                cell.fill.solid()
-                cell.fill.fore_color.rgb = _hex_to_rgb(fill_hex)
-                _set_table_cell_borders(cell, divider_hex, bottom_pt=0.75, top_pt=0.0)
-                text_hex = cell_col_hex
-                is_bold = c_idx == 0 and col_count >= 2
-
-            tf = cell.text_frame
-            tf.word_wrap = True
-            p = tf.paragraphs[0]
-            # Right-align pure numeric columns (after first label column)
-            val_str = str(raw_val or "").strip()
-            is_numeric = c_idx > 0 and bool(
-                re.fullmatch(r"[+\-¥$€£]?\d[\d,.]*\s*[%倍×xX亿万kKmMbBms]*", val_str)
-            )
-            p.alignment = PP_ALIGN.RIGHT if is_numeric else PP_ALIGN.LEFT
-            _fill_paragraph(
-                p,
-                val_str,
-                font_size,
-                line_pt,
-                _hex_to_rgb(text_hex),
-                bold=is_bold,
-            )
-
-
-def _export_custom_chart(
-    pptx_slide,
-    el: CanvasElement,
-    theme: ThemeSpec,
-) -> None:
-    """Write a native editable PowerPoint chart with embedded Excel data & theme colors."""
-    cats = list(el.chart_categories or [])
-    series_list = list(el.chart_series or [])
-    if not cats or not series_list:
-        return
-
-    chart_type_map = {
-        "bar": XL_CHART_TYPE.COLUMN_CLUSTERED,
-        "stacked_bar": XL_CHART_TYPE.COLUMN_STACKED,
-        "hbar": XL_CHART_TYPE.BAR_CLUSTERED,
-        "line": XL_CHART_TYPE.LINE_MARKERS,
-        "donut": XL_CHART_TYPE.DOUGHNUT,
-    }
-    xl_type = chart_type_map.get(el.chart_type or "bar", XL_CHART_TYPE.COLUMN_CLUSTERED)
-
-    chart_data = CategoryChartData()
-    chart_data.categories = cats
-    effective_series = series_list[:1] if el.chart_type == "donut" else series_list
-    for s in effective_series:
-        chart_data.add_series(s.name, [float(v) for v in s.values])
-
-    graphic = pptx_slide.shapes.add_chart(
-        xl_type, Pt(el.x), Pt(el.y), Pt(el.w), Pt(el.h), chart_data
-    )
-    chart = graphic.chart
-    palette = theme.chart_palette
-
-    # Title
-    if el.chart_title and el.chart_title.strip():
-        chart.has_title = True
-        title_tf = chart.chart_title.text_frame
-        title_tf.clear()
-        p = title_tf.paragraphs[0]
-        _fill_paragraph(
-            p, el.chart_title.strip(), 14, 18, theme.title_rgb, bold=True
-        )
-    else:
-        chart.has_title = False
-
-    # Legend
-    show_legend = len(effective_series) > 1 or el.chart_type == "donut"
-    chart.has_legend = show_legend
-    if show_legend:
-        chart.legend.position = XL_LEGEND_POSITION.BOTTOM
-        chart.legend.include_in_layout = False
-        chart.legend.font.size = Pt(10)
-        chart.legend.font.name = FONT_LATIN
-        chart.legend.font.color.rgb = theme.muted_rgb
-
-    # Series & point coloring
-    plot = chart.plots[0]
-    for s_idx, (s_model, pptx_series) in enumerate(zip(effective_series, plot.series)):
-        fallback_hex = palette[s_idx % len(palette)]
-        s_hex = resolve_canvas_hex(s_model.color, theme, fallback_hex) or fallback_hex
-        s_rgb = _hex_to_rgb(s_hex)
-
-        if el.chart_type == "donut":
-            for pt_idx in range(len(cats)):
-                pt_hex = palette[pt_idx % len(palette)]
-                pt = pptx_series.points[pt_idx]
-                pt.format.fill.solid()
-                pt.format.fill.fore_color.rgb = _hex_to_rgb(pt_hex)
-        elif el.chart_type == "line":
-            pptx_series.format.line.color.rgb = s_rgb
-            pptx_series.format.line.width = Pt(2.5)
-            pptx_series.smooth = False
-        else:
-            pptx_series.format.fill.solid()
-            pptx_series.format.fill.fore_color.rgb = s_rgb
-
-    # Data labels
-    show_vals = True if el.show_values is None else bool(el.show_values)
-    plot.has_data_labels = show_vals
-    if show_vals:
-        dl = plot.data_labels
-        dl.font.size = Pt(10)
-        dl.font.name = FONT_LATIN
-        dl.font.color.rgb = (
-            RGBColor(0xFF, 0xFF, 0xFF) if el.chart_type == "stacked_bar" else theme.body_rgb
-        )
-        suffix = (el.value_suffix or "").strip()
-        if suffix:
-            safe_suffix = suffix.replace('"', "")
-            dl.number_format = f'0.##"{safe_suffix}"'
-        if el.chart_type in ("bar", "hbar"):
-            try:
-                dl.position = XL_DATA_LABEL_POSITION.OUTSIDE_END
-            except Exception:
-                pass
-        elif el.chart_type == "stacked_bar":
-            try:
-                dl.position = XL_DATA_LABEL_POSITION.CENTER
-            except Exception:
-                pass
-
-    # Clean axes for cartesian charts
-    if el.chart_type in ("bar", "stacked_bar", "hbar", "line"):
-        try:
-            cat_axis = chart.category_axis
-            cat_axis.tick_labels.font.size = Pt(10)
-            cat_axis.tick_labels.font.name = FONT_LATIN
-            cat_axis.tick_labels.font.color.rgb = theme.muted_rgb
-            cat_axis.format.line.color.rgb = theme.divider_rgb
-        except Exception:
-            pass
-        try:
-            val_axis = chart.value_axis
-            val_axis.tick_labels.font.size = Pt(9)
-            val_axis.tick_labels.font.name = FONT_LATIN
-            val_axis.tick_labels.font.color.rgb = theme.muted_rgb
-            val_axis.has_major_gridlines = True
-            val_axis.major_gridlines.format.line.color.rgb = theme.divider_rgb
-            val_axis.format.line.fill.background()
-        except Exception:
-            pass
-
-
-def _add_clean_autoshape(
-    pptx_slide,
-    shape_type,
-    x: float,
-    y: float,
-    w: float,
-    h: float,
-    *,
-    fill_hex: Optional[str] = None,
-    border_hex: Optional[str] = None,
-    border_w: float = 0.0,
-    radius_pt: Optional[float] = None,
-):
-    """Create a shadowless native PPTX AutoShape with exact fill/border/radius."""
-    shape = pptx_slide.shapes.add_shape(shape_type, Pt(x), Pt(y), Pt(w), Pt(h))
+def _clear_shadow(shape) -> None:
     shape.shadow.inherit = False
     style_el = shape._element.find(qn("p:style"))
-    if style_el is not None:
-        effect_ref = style_el.find(qn("a:effectRef"))
-        if effect_ref is not None:
-            effect_ref.set("idx", "0")
-    if radius_pt is not None and shape_type == MSO_SHAPE.ROUNDED_RECTANGLE and min(w, h) > 0:
-        try:
-            shape.adjustments[0] = min(0.5, max(0.0, radius_pt / min(w, h)))
-        except Exception:
-            pass
+    eff = style_el.find(qn("a:effectRef")) if style_el is not None else None
+    if eff is not None:
+        eff.set("idx", "0")
+
+
+def _fill_paragraph(paragraph, text: str, size_pt: int, line_pt: int, color_rgb: RGBColor, bold: bool = False) -> None:
+    paragraph.line_spacing = Pt(line_pt)
+    for i, line in enumerate(text.split("\n")):
+        if i > 0:
+            paragraph.add_line_break()
+        run = paragraph.add_run()
+        run.text, run.font.size, run.font.name, run.font.color.rgb = line, Pt(size_pt), FONT_LATIN, color_rgb
+        if bold:
+            run.font.bold = True
+        rPr = run._r.get_or_add_rPr()
+        ea = rPr.find(qn("a:ea")) or rPr.makeelement(qn("a:ea"), {})
+        if ea.getparent() is None:
+            rPr.append(ea)
+        ea.set("typeface", FONT_EA)
+
+
+def _configure_textbox(pptx_slide, x: float, y: float, w: float, h: float, *, pad_x: float = 0, pad_y: float = 0, word_wrap: bool = True, anchor: MSO_ANCHOR = MSO_ANCHOR.TOP):
+    tf = pptx_slide.shapes.add_textbox(Pt(x), Pt(y), Pt(w), Pt(h)).text_frame
+    tf.word_wrap, tf.auto_size, tf.vertical_anchor = word_wrap, MSO_AUTO_SIZE.NONE, anchor
+    tf.margin_left, tf.margin_right, tf.margin_top, tf.margin_bottom = Pt(pad_x), Pt(pad_x), Pt(pad_y), Pt(pad_y)
+    return tf
+
+
+def _write_box(pptx_slide, x: float, y: float, w: float, h: float, text: str, sz: int, ln: int, col_rgb: RGBColor, *, align=PP_ALIGN.LEFT, bold: bool = False, pad_x: float = 0, pad_y: float = 0, word_wrap: bool = True):
+    tf = _configure_textbox(pptx_slide, x, y, w, h, pad_x=pad_x, pad_y=pad_y, word_wrap=word_wrap)
+    tf.paragraphs[0].alignment = align
+    _fill_paragraph(tf.paragraphs[0], text, sz, ln, col_rgb, bold=bold)
+    return tf
+
+
+def _add_line(pptx_slide, x1_pt: float, y1_pt: float, x2_pt: float, y2_pt: float, color_rgb: RGBColor, width_pt: float = 1.5) -> None:
+    line = pptx_slide.shapes.add_connector(MSO_CONNECTOR.STRAIGHT, Pt(x1_pt), Pt(y1_pt), Pt(x2_pt), Pt(y2_pt))
+    line.line.color.rgb, line.line.width = color_rgb, Pt(width_pt)
+    _clear_shadow(line)
+
+
+def _add_clean_autoshape(pptx_slide, shape_type, x: float, y: float, w: float, h: float, *, fill_hex: Optional[str] = None, border_hex: Optional[str] = None, border_w: float = 0.0, radius_pt: Optional[float] = None):
+    shape = pptx_slide.shapes.add_shape(shape_type, Pt(x), Pt(y), Pt(w), Pt(h))
+    _clear_shadow(shape)
+    if radius_pt is not None and shape_type == MSO_SHAPE.ROUNDED_RECTANGLE and min(w, h) > 0 and len(shape.adjustments):
+        shape.adjustments[0] = min(0.5, max(0.0, radius_pt / min(w, h)))
+    shape.fill.solid() if fill_hex else shape.fill.background()
     if fill_hex:
-        shape.fill.solid()
         shape.fill.fore_color.rgb = _hex_to_rgb(fill_hex)
-    else:
-        shape.fill.background()
     if border_hex and border_w > 0:
-        shape.line.color.rgb = _hex_to_rgb(border_hex)
-        shape.line.width = Pt(border_w)
+        shape.line.color.rgb, shape.line.width = _hex_to_rgb(border_hex), Pt(border_w)
     else:
         shape.line.fill.background()
     return shape
 
 
-def _hex_luminance(hex_color: str) -> float:
-    clean = (hex_color or "").strip().lstrip("#")
-    if len(clean) != 6:
-        return 0.0
-    r = int(clean[0:2], 16) / 255.0
-    g = int(clean[2:4], 16) / 255.0
-    b = int(clean[4:6], 16) / 255.0
-    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+def _image_stat_key(img_path: pathlib.Path) -> tuple[str, int, int]:
+    r = img_path.resolve()
+    st = r.stat()
+    return (str(r), st.st_mtime_ns, st.st_size)
 
 
-def _export_custom_diagram(
-    pptx_slide,
-    el: CanvasElement,
-    theme: ThemeSpec,
-    slide_bg_hex: str,
-) -> None:
-    """Write a structured timeline or process diagram as 100% native editable PPTX shapes."""
-    steps = list(el.diagram_steps or [])
-    if len(steps) < 2:
-        return
-    dtype = el.diagram_type or "timeline"
-    n = len(steps)
-    bx, by, bw, bh = float(el.x), float(el.y), float(el.w), float(el.h)
+def _image_dimensions(img_path: pathlib.Path) -> tuple[int, int]:
+    key = _image_stat_key(img_path)
+    with _IMAGE_LOCK:
+        dims = _IMAGE_SIZE_CACHE.get(key)
+    if dims is not None:
+        return dims
+    with Image.open(img_path) as im:
+        exif = im.getexif()
+        orient = exif.get(274, 1) if exif else 1
+        dims = (im.height, im.width) if orient in (5, 6, 7, 8) else im.size
+    with _IMAGE_LOCK:
+        if len(_IMAGE_SIZE_CACHE) >= 256:
+            _IMAGE_SIZE_CACHE.clear()
+        _IMAGE_SIZE_CACHE[key] = dims
+    return dims
 
-    accent_hex = theme.accent_hex
-    accent_fg_hex = "#FFFFFF" if _hex_luminance(accent_hex) < 0.62 else "#141416"
-    surface_hex = theme.surface_hex
-    divider_hex = theme.divider_hex
-    title_rgb = _hex_to_rgb(theme.title_hex)
-    body_rgb = _hex_to_rgb(theme.body_hex)
-    accent_rgb = _hex_to_rgb(accent_hex)
-    accent_fg_rgb = _hex_to_rgb(accent_fg_hex)
-    divider_rgb = _hex_to_rgb(theme.divider_hex)
 
-    def _add_card_text(
-        tx: float,
-        ty: float,
-        tw: float,
-        th: float,
-        title_str: str,
-        desc_str: str,
-        title_pt: int,
-        desc_pt: int,
-    ) -> None:
-        tb = pptx_slide.shapes.add_textbox(Pt(tx), Pt(ty), Pt(tw), Pt(th))
-        tf = tb.text_frame
-        tf.word_wrap = True
-        tf.auto_size = MSO_AUTO_SIZE.NONE
-        tf.vertical_anchor = MSO_ANCHOR.TOP
-        tf.margin_left = Pt(0)
-        tf.margin_right = Pt(0)
-        tf.margin_top = Pt(0)
-        tf.margin_bottom = Pt(0)
+def _add_picture_contain(pptx_slide, img_path: pathlib.Path, box_pt: tuple[float, float, float, float]) -> None:
+    bx, by, bw, bh = box_pt
+    img_w, img_h = _image_dimensions(img_path)
+    if img_w <= 0 or img_h <= 0:
+        raise ValueError(f"Image '{img_path.name}' has invalid dimensions.")
+    scale = min(bw / img_w, bh / img_h)
+    dw, dh = round(img_w * scale, 6), round(img_h * scale, 6)
+    pptx_slide.shapes.add_picture(str(img_path), Pt(bx + (bw - dw) / 2.0), Pt(by + (bh - dh) / 2.0), width=Pt(dw), height=Pt(dh))
 
-        p_title = tf.paragraphs[0]
-        p_title.alignment = PP_ALIGN.LEFT
-        p_title.space_after = Pt(6) if desc_str else Pt(0)
-        _fill_paragraph(
-            p_title,
-            title_str,
-            title_pt,
-            int(round(title_pt * 1.28)),
-            title_rgb,
-            bold=True,
-        )
-        if desc_str:
-            p_desc = tf.add_paragraph()
-            p_desc.alignment = PP_ALIGN.LEFT
-            _fill_paragraph(
-                p_desc,
-                desc_str,
-                desc_pt,
-                int(round(desc_pt * 1.38)),
-                body_rgb,
-                bold=False,
+
+def _cover_image_bytes(img_path: pathlib.Path, w_pt: float, h_pt: float) -> bytes:
+    tw, th = max(2, int(round(w_pt * 2))), max(2, int(round(h_pt * 2)))
+    cache_key = (*_image_stat_key(img_path), tw, th)
+    with _IMAGE_LOCK:
+        cached = _COVER_BYTES_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    with Image.open(img_path) as im:
+        im = ImageOps.exif_transpose(im)
+        rgb = im.convert("RGBA") if im.mode in ("RGBA", "P") else im.convert("RGB")
+        buf = io.BytesIO()
+        ImageOps.fit(rgb, (tw, th), method=Image.Resampling.LANCZOS).save(buf, format="PNG", compress_level=1)
+        data = buf.getvalue()
+    with _IMAGE_LOCK:
+        if len(_COVER_BYTES_CACHE) >= 64:
+            _COVER_BYTES_CACHE.clear()
+        _COVER_BYTES_CACHE[cache_key] = data
+    return data
+
+
+def _group_boxes(slide: Slide) -> list[tuple[str, list[tuple[str, str]]]]:
+    groups: dict[str, list[tuple[str, str]]] = {}
+    for el in slide.elements:
+        groups.setdefault(el.type, []).append((el.element_id, el.content))
+    return list(groups.items())
+
+
+def _custom_text_style(el: CanvasElement) -> tuple[int, int, int]:
+    base, lh = int(el.font_size or 18), el.line_height
+    comp = (base * 1.35) if (lh is None or lh <= 0) else (base * lh if lh <= 4.0 else lh)
+    return base, max(int(round(base * 1.15)), int(round(comp))), 0
+
+
+def _table_grid(el: CanvasElement) -> tuple[list[tuple[bool, list[str]]], int]:
+    headers, body = list(el.headers or []), [list(r) for r in (el.rows or [])]
+    cols = len(headers) if headers else max((len(r) for r in body), default=0)
+    if cols < 1:
+        return [], 0
+    rows = ([(True, [str(v or "").strip() for v in (headers + [""] * cols)[:cols]])] if headers else [])
+    rows.extend((False, [str(v or "").strip() for v in (r + [""] * cols)[:cols]]) for r in body)
+    return rows, cols
+
+
+def _fit_and_collect(
+    texts: list[str], *, fonts: FontPair, w: float, h: float, candidates: list[tuple[int, int, int]],
+    pad_x_pt: float, pad_y_pt: float, errors: list[str], prefix: str, overflow_msg: str,
+    indent_pt: float = 0, wrap: bool = True, per_para_prefixes: list[str] | None = None,
+) -> tuple[int, int, int] | None:
+    last_m = None
+    for cand in candidates:
+        last_m = measure_box(texts, fonts=fonts, width_pt=w, height_pt=h, size_pt=cand[0], line_pt=cand[1], space_after_pt=cand[2], pad_x_pt=pad_x_pt, pad_y_pt=pad_y_pt, indent_pt=indent_pt, wrap=wrap)
+        if last_m.fits and not last_m.issues:
+            return cand
+    assert last_m is not None
+    for p_pfx, para in zip(per_para_prefixes or [prefix] * len(last_m.paragraphs), last_m.paragraphs):
+        errors.extend(f"{p_pfx}: [{iss.code}] {iss.message}" for iss in para.issues)
+    if not last_m.fits:
+        errors.append(overflow_msg.format(req=last_m.required_height_pt))
+    return None
+
+
+def _measure_custom_slide(slide: Slide, fonts: FontPair, auto_fit: bool, resolved: dict[tuple[str, str], tuple[int, int, int]], errors: list[str]) -> None:
+    """Validate bounds, text overflow, and content overlap on a freeform custom slide."""
+    boxes: list[tuple[str, float, float, float, float]] = []
+    for el in slide.custom_elements or []:
+        pfx = f"Slide '{slide.slide_id}', element '{el.id}'"
+        if el.kind == "line":
+            x2, y2 = el.x + el.w, el.y + el.h
+            if min(el.x, el.y, x2, y2) < -2 or max(el.x, x2) > CANVAS_W_PT + 2 or max(el.y, y2) > CANVAS_H_PT + 2:
+                errors.append(f"{pfx}: [OUT_OF_BOUNDS] Line endpoints ({el.x:.0f},{el.y:.0f})-({x2:.0f},{y2:.0f}) exceed 960x540 canvas.")
+            continue
+        if el.w <= 0 or el.h <= 0:
+            errors.append(f"{pfx}: [OUT_OF_BOUNDS] Width and height must be positive (got {el.w}x{el.h}).")
+            continue
+        if el.x < -2 or el.y < -2 or el.x + el.w > CANVAS_W_PT + 2 or el.y + el.h > CANVAS_H_PT + 2:
+            errors.append(f"{pfx}: [OUT_OF_BOUNDS] Box ({el.x:.0f},{el.y:.0f},{el.w:.0f}x{el.h:.0f}) exceeds 960x540 canvas.")
+            continue
+
+        if el.kind == "text":
+            boxes.append((el.id, el.x, el.y, el.x + el.w, el.y + el.h))
+            base_sz, base_ln, _ = _custom_text_style(el)
+            content = (el.text or "").strip()
+            if not content:
+                resolved[(slide.slide_id, f"custom:{el.id}")] = (base_sz, base_ln, 0)
+                continue
+            ratio = base_ln / max(1, base_sz)
+            cands = list(dict.fromkeys((max(12, base_sz - st), max(max(12, base_sz - st) + 3, int(round(max(12, base_sz - st) * ratio))), 0) for st in ((0, 2, 4) if auto_fit else (0,))))
+            chosen = _fit_and_collect([content], fonts=fonts, w=el.w, h=el.h, candidates=cands, pad_x_pt=CUSTOM_PAD_X_PT, pad_y_pt=CUSTOM_PAD_Y_PT, errors=errors, prefix=pfx, overflow_msg=f"{pfx}: [OVERFLOW] needs {{req:.1f}}pt (+8% margin) but box height is {el.h:.0f}pt.")
+            if chosen is not None:
+                resolved[(slide.slide_id, f"custom:{el.id}")] = chosen
+        elif el.kind == "table":
+            rows, cols = _table_grid(el)
+            err = (
+                f"{pfx}: [INVALID_TABLE] Table requires non-empty headers or rows." if not (el.headers or []) and not (el.rows or []) else
+                f"{pfx}: [INVALID_TABLE] Column count must be 1..8 (got {cols})." if not (1 <= cols <= 8) else
+                f"{pfx}: [OVERFLOW] Table has {len(rows)} rows (max 13 including header)." if len(rows) > 13 else
+                f"{pfx}: [OVERFLOW] Table box {el.w:.0f}x{el.h:.0f}pt is too small (min 160x60pt)." if el.w < 160 or el.h < 60 else
+                f"{pfx}: [OVERFLOW] Table row height {el.h / len(rows):.1f}pt is too cramped for {len(rows)} rows (need >=20pt/row; increase height h or reduce rows)." if el.h / len(rows) < 20 else None
             )
-
-    if dtype == "process":
-        arrow_gap = 22.0 if n <= 4 else 16.0
-        col_w = (bw - arrow_gap * (n - 1)) / n
-        title_pt = 14 if col_w >= 145 else 13
-        desc_pt = 12 if col_w >= 155 else 11
-        pad_x = 12.0 if col_w >= 135 else 9.0
-        pad_y = 12.0
-
-        for idx, step in enumerate(steps):
-            cx = bx + idx * (col_w + arrow_gap)
-            # Step card (tonal surface with subtle divider hairline)
-            _add_clean_autoshape(
-                pptx_slide,
-                MSO_SHAPE.ROUNDED_RECTANGLE,
-                cx,
-                by,
-                col_w,
-                bh,
-                fill_hex=surface_hex,
-                border_hex=divider_hex,
-                border_w=0.75,
-                radius_pt=12.0,
-            )
-            # Number / phase pill badge
-            badge_txt = (step.label or "").strip() or f"{idx + 1:02d}"
-            est_w = sum(11.0 if ord(ch) > 127 else 7.2 for ch in badge_txt) + 16.0
-            badge_w = min(max(34.0, est_w), max(34.0, col_w - pad_x * 2))
-            badge_h = 22.0
-            pill = _add_clean_autoshape(
-                pptx_slide,
-                MSO_SHAPE.ROUNDED_RECTANGLE,
-                cx + pad_x,
-                by + pad_y,
-                badge_w,
-                badge_h,
-                fill_hex=accent_hex,
-                radius_pt=11.0,
-            )
-            ptf = pill.text_frame
-            ptf.word_wrap = False
-            ptf.auto_size = MSO_AUTO_SIZE.NONE
-            ptf.vertical_anchor = MSO_ANCHOR.MIDDLE
-            ptf.margin_left = Pt(4)
-            ptf.margin_right = Pt(4)
-            ptf.margin_top = Pt(4)
-            ptf.margin_bottom = Pt(2)
-            pp = ptf.paragraphs[0]
-            pp.alignment = PP_ALIGN.CENTER
-            _fill_paragraph(pp, badge_txt, 10, 12, accent_fg_rgb, bold=True)
-
-            # Title + Description
-            text_y = by + pad_y + badge_h + 10.0
-            text_h = max(32.0, by + bh - text_y - pad_y)
-            _add_card_text(
-                cx + pad_x,
-                text_y,
-                max(36.0, col_w - pad_x * 2),
-                text_h,
-                (step.title or "").strip(),
-                (step.desc or "").strip(),
-                title_pt,
-                desc_pt,
-            )
-
-            # Connector arrow to next step
-            if idx < n - 1:
-                aw = max(8.0, arrow_gap - 8.0)
-                ah = 13.0
-                ax = cx + col_w + (arrow_gap - aw) / 2.0
-                ay = by + (bh - ah) / 2.0
-                _add_clean_autoshape(
-                    pptx_slide,
-                    MSO_SHAPE.RIGHT_ARROW,
-                    ax,
-                    ay,
-                    aw,
-                    ah,
-                    fill_hex=accent_hex,
+            if err:
+                errors.append(err)
+                continue
+            col_w, row_h, fz = el.w / cols, el.h / len(rows), int(el.table_font_size or 14)
+            cand = [(fz, max(fz + 3, int(round(fz * 1.25))), 0)]
+            for r_idx, (_, cells) in enumerate(rows):
+                for c_idx, text in enumerate(cells):
+                    cp = f"{pfx}, cell r{r_idx + 1}c{c_idx + 1}"
+                    _fit_and_collect([text], fonts=fonts, w=col_w, h=row_h, candidates=cand, pad_x_pt=TABLE_PAD_X_PT, pad_y_pt=TABLE_PAD_Y_PT, errors=errors, prefix=cp, overflow_msg=f"{cp}: [OVERFLOW] needs {{req:.1f}}pt (+8% margin) but row height is {row_h:.1f}pt.")
+            boxes.append((el.id, el.x, el.y, el.x + el.w, el.y + el.h))
+        elif el.kind in ("chart", "diagram"):
+            if el.kind == "chart":
+                cats, series = el.chart_categories or [], el.chart_series or []
+                bad = (
+                    f"{pfx}: [INVALID_CHART] chart_type must be one of bar/stacked_bar/hbar/line/donut (got {el.chart_type!r})." if el.chart_type not in _CHART_TYPE_MAP else
+                    f"{pfx}: [INVALID_CHART] chart_categories must have 1..12 items (got {len(cats)})." if not (1 <= len(cats) <= 12) else
+                    f"{pfx}: [INVALID_CHART] chart_series must have 1..5 series (got {len(series)})." if not (1 <= len(series) <= 5) else
+                    next((f"{pfx}: [INVALID_CHART] Series '{s.name}' has {len(s.values)} values, expected {len(cats)} to match chart_categories." for s in series if len(s.values) != len(cats)), None) or
+                    (f"{pfx}: [OVERFLOW] Chart box {el.w:.0f}x{el.h:.0f}pt is too small (min 180x120pt)." if el.w < 180 or el.h < 120 else None)
                 )
-        return
+            else:
+                dtype, steps = el.diagram_type or "timeline", el.diagram_steps or []
+                min_w, empty_t = (480 if len(steps) >= 5 else 320), [i + 1 for i, st in enumerate(steps) if not (st.title or "").strip()]
+                bad = (
+                    f"{pfx}: [INVALID_DIAGRAM] diagram_type must be timeline or process (got {el.diagram_type!r})." if dtype not in ("timeline", "process") else
+                    f"{pfx}: [INVALID_DIAGRAM] diagram_steps must have 2..6 items (got {len(steps)})." if not (2 <= len(steps) <= 6) else
+                    f"{pfx}: [INVALID_DIAGRAM] Step(s) {empty_t} must have a non-empty title." if empty_t else
+                    f"{pfx}: [OVERFLOW] Diagram box {el.w:.0f}x{el.h:.0f}pt is too small for {len(steps)} steps (min {min_w}x120pt)." if el.w < min_w or el.h < 120 else None
+                )
+            if bad:
+                errors.append(bad)
+            else:
+                boxes.append((el.id, el.x, el.y, el.x + el.w, el.y + el.h))
 
-    # ── Timeline mode ("timeline") ──
-    gap = 14.0 if n <= 4 else 10.0
-    col_w = (bw - gap * (n - 1)) / n
-    title_pt = 14 if col_w >= 145 else 13
-    desc_pt = 12 if col_w >= 155 else 11
-    pad_x = 12.0 if col_w >= 135 else 9.0
-    pad_y = 11.0
-
-    track_y = by + 34.0
-    node_d = 16.0
-    card_y = track_y + 18.0
-    card_h = max(56.0, by + bh - card_y)
-
-    # Horizontal track line connecting node centers
-    first_cx = bx + col_w / 2.0
-    last_cx = bx + bw - col_w / 2.0
-    _add_line(
-        pptx_slide,
-        first_cx,
-        track_y,
-        last_cx,
-        track_y,
-        divider_rgb,
-        width_pt=2.0,
-    )
-
-    for idx, step in enumerate(steps):
-        col_x = bx + idx * (col_w + gap)
-        center_x = col_x + col_w / 2.0
-
-        # Milestone label above track
-        lbl_txt = (step.label or "").strip() or f"0{idx + 1}"
-        lbl_box = pptx_slide.shapes.add_textbox(
-            Pt(col_x), Pt(by), Pt(col_w), Pt(22.0)
-        )
-        ltf = lbl_box.text_frame
-        ltf.word_wrap = False
-        ltf.auto_size = MSO_AUTO_SIZE.NONE
-        ltf.margin_left = Pt(2)
-        ltf.margin_right = Pt(2)
-        ltf.margin_top = Pt(2)
-        ltf.margin_bottom = Pt(0)
-        lp = ltf.paragraphs[0]
-        lp.alignment = PP_ALIGN.CENTER
-        _fill_paragraph(lp, lbl_txt, 11, 14, accent_rgb, bold=True)
-
-        # Accent circle node sitting on the track
-        _add_clean_autoshape(
-            pptx_slide,
-            MSO_SHAPE.OVAL,
-            center_x - node_d / 2.0,
-            track_y - node_d / 2.0,
-            node_d,
-            node_d,
-            fill_hex=accent_hex,
-            border_hex=slide_bg_hex,
-            border_w=2.0,
-        )
-
-        # Tonal content card below node
-        _add_clean_autoshape(
-            pptx_slide,
-            MSO_SHAPE.ROUNDED_RECTANGLE,
-            col_x,
-            card_y,
-            col_w,
-            card_h,
-            fill_hex=surface_hex,
-            border_hex=divider_hex,
-            border_w=0.75,
-            radius_pt=10.0,
-        )
-        _add_card_text(
-            col_x + pad_x,
-            card_y + pad_y,
-            max(36.0, col_w - pad_x * 2),
-            max(32.0, card_h - pad_y * 2),
-            (step.title or "").strip(),
-            (step.desc or "").strip(),
-            title_pt,
-            desc_pt,
-        )
+    for i, (id_a, ax1, ay1, ax2, ay2) in enumerate(boxes):
+        for id_b, bx1, by1, bx2, by2 in boxes[i + 1:]:
+            if (ax1 + 2 < bx2 - 2) and (ax2 - 2 > bx1 + 2) and (ay1 + 2 < by2 - 2) and (ay2 - 2 > by1 + 2):
+                errors.append(f"Slide '{slide.slide_id}': [OVERLAP] Content elements '{id_a}' and '{id_b}' overlap.")
 
 
-def _measure_and_resolve(
-    artifact: Artifact,
-    fonts: FontPair,
-    auto_fit: bool,
-    *,
-    decorative: bool = False,
-    brand: dict | None = None,
-) -> tuple[dict[tuple[str, str], tuple[int, int, int]], list[str]]:
+def _measure_and_resolve(artifact: Artifact, fonts: FontPair, auto_fit: bool, *, decorative: bool = False, brand: dict | None = None) -> tuple[dict[tuple[str, str], tuple[int, int, int]], list[str]]:
     resolved: dict[tuple[str, str], tuple[int, int, int]] = {}
     errors: list[str] = []
-
+    footer_text = (brand.get("footer_text") or "").strip() if isinstance(brand, dict) else ""
     for slide in artifact.slides:
         if slide.custom_elements:
             _measure_custom_slide(slide, fonts, auto_fit, resolved, errors)
         else:
-            _measure_fixed_slide(slide, fonts, auto_fit, decorative, resolved, errors)
-        _measure_brand_footer(slide, fonts, brand, errors)
-
+            for role, items in _group_boxes(slide):
+                if role == "image":
+                    continue
+                _, _, w, h = _box_for(slide.layout, role, decorative=decorative)
+                cands = _style_candidates(slide.layout, role, auto_fit, decorative=decorative)
+                sfx = f" (even at min {cands[-1][0]}pt)" if auto_fit and len(cands) > 1 else ""
+                ids = ", ".join(eid for eid, _ in items)
+                if (chosen := _fit_and_collect([c for _, c in items], fonts=fonts, w=w, h=h, candidates=cands, pad_x_pt=PAD_X_PT, pad_y_pt=PAD_Y_PT, errors=errors, prefix=f"Slide '{slide.slide_id}'", overflow_msg=f"Slide '{slide.slide_id}', role '{role}' (elements: {ids}): [OVERFLOW] needs {{req:.1f}}pt (+8% margin) but box height is {h}pt{sfx}.", indent_pt=BULLET_INDENT_PT if role == "bullet" else 0, per_para_prefixes=[f"Slide '{slide.slide_id}', element '{eid}'" for eid, _ in items])) is not None:
+                    resolved[(slide.slide_id, role)] = chosen
+        if footer_text and not (slide.layout == SlideLayout.COVER and not slide.custom_elements):
+            fpfx = f"Slide '{slide.slide_id}', element 'brand-footer'"
+            _fit_and_collect([footer_text], fonts=fonts, w=FOOTER_WIDTH_PT, h=FOOTER_HEIGHT_PT, candidates=[(FOOTER_SIZE_PT, FOOTER_LINE_PT, 0)], pad_x_pt=0, pad_y_pt=0, wrap=False, errors=errors, prefix=fpfx, overflow_msg=f"{fpfx}: [OVERFLOW] needs {{req:.1f}}pt (+8% margin) but box height is {FOOTER_HEIGHT_PT}pt.")
     return resolved, errors
 
 
-def _measure_fixed_slide(
-    slide: Slide,
-    fonts: FontPair,
-    auto_fit: bool,
-    decorative: bool,
-    resolved: dict[tuple[str, str], tuple[int, int, int]],
-    errors: list[str],
-) -> None:
-    for role, items in _group_boxes(slide):
-        if role == "image":
-            continue
-        _x, _y, w, h = _box_for(slide.layout, role, decorative=decorative)
-        candidates = _style_candidates(slide.layout, role, auto_fit, decorative=decorative)
-        chosen_style = None
-        last_measurement = None
-
-        for candidate in candidates:
-            size_pt, line_pt, space_after_pt = candidate
-            measured = measure_box(
-                [content for _, content in items],
-                fonts=fonts,
-                width_pt=w,
-                height_pt=h,
-                size_pt=size_pt,
-                line_pt=line_pt,
-                space_after_pt=space_after_pt,
-                pad_x_pt=PAD_X_PT,
-                pad_y_pt=PAD_Y_PT,
-                indent_pt=BULLET_INDENT_PT if role == "bullet" else 0,
-            )
-            last_measurement = measured
-            if measured.fits and not measured.issues:
-                chosen_style = candidate
-                break
-
-        if chosen_style is not None:
-            resolved[(slide.slide_id, role)] = chosen_style
-            continue
-
-        assert last_measurement is not None
-        min_size_pt = candidates[-1][0]
-        for (element_id, _), para in zip(items, last_measurement.paragraphs):
-            for issue in para.issues:
-                errors.append(
-                    f"Slide '{slide.slide_id}', element '{element_id}': "
-                    f"[{issue.code}] {issue.message}"
-                )
-        if not last_measurement.fits:
-            suffix = (
-                f" (even at min {min_size_pt}pt)" if auto_fit and len(candidates) > 1 else ""
-            )
-            errors.append(
-                f"Slide '{slide.slide_id}', role '{role}' "
-                f"(elements: {', '.join(eid for eid, _ in items)}): "
-                f"[OVERFLOW] needs {last_measurement.required_height_pt:.1f}pt "
-                f"(+8% margin) but box height is {h}pt{suffix}."
-            )
-
-
-def _apply_brand_overlay(
-    pptx_slide,
-    slide: Slide,
-    theme: ThemeSpec,
-    brand: dict | None,
-    assets_dir: pathlib.Path | None,
-) -> None:
-    """Apply optional project brand footer text and corner logo on non-cover slides."""
-    if not brand or not isinstance(brand, dict) or not _footer_applies(slide):
+def _export_custom_table(pptx_slide, el: CanvasElement, theme: ThemeSpec, slide_bg_hex: str) -> None:
+    rows, col_count = _table_grid(el)
+    if col_count < 1 or not rows:
         return
+    tbl = pptx_slide.shapes.add_table(len(rows), col_count, Pt(el.x), Pt(el.y), Pt(el.w), Pt(el.h)).table
+    if tbl._tbl.tblPr is not None:
+        tbl._tbl.tblPr.set("firstRow", "0")
+        tbl._tbl.tblPr.set("bandRow", "0")
+    for col in tbl.columns:
+        col.width = Pt(el.w / col_count)
+    for row in tbl.rows:
+        row.height = Pt(el.h / len(rows))
 
-    footer_text = (brand.get("footer_text") or "").strip()
-    logo_id = (brand.get("logo_asset_id") or "").strip()
-    logo_pos = brand.get("logo_position") or "top_right"
+    fz, line_pt = int(el.table_font_size or 14), max(int(el.table_font_size or 14) + 3, int(round(int(el.table_font_size or 14) * 1.25)))
+    hdr_fill = resolve_canvas_hex(el.header_fill, theme, theme.surface_hex) or theme.surface_hex
+    hdr_col = resolve_canvas_hex(el.header_color, theme, theme.title_hex) or theme.title_hex
+    cell_col = resolve_canvas_hex(el.cell_color, theme, theme.body_hex) or theme.body_hex
+    stripe_hex = resolve_canvas_hex(el.stripe_fill, theme, theme.surface_hex)
+    div_hex, has_hdr = theme.divider_hex.lstrip("#").upper(), bool(el.headers)
 
+    for r_idx, (is_hdr, cells_text) in enumerate(rows):
+        data_idx = r_idx - (1 if has_hdr else 0)
+        for c_idx, val_str in enumerate(cells_text):
+            cell = tbl.cell(r_idx, c_idx)
+            cell.vertical_anchor = MSO_ANCHOR.MIDDLE
+            cell.margin_left, cell.margin_right, cell.margin_top, cell.margin_bottom = Pt(TABLE_PAD_X_PT), Pt(TABLE_PAD_X_PT), Pt(TABLE_PAD_Y_PT), Pt(TABLE_PAD_Y_PT)
+            cell.fill.solid()
+            cell.fill.fore_color.rgb = _hex_to_rgb(hdr_fill if is_hdr else (stripe_hex if (data_idx % 2 == 1 and stripe_hex) else slide_bg_hex))
+            tcPr = cell._tc.get_or_add_tcPr()
+            for tag, w_pt in (("a:lnL", 0.0), ("a:lnR", 0.0), ("a:lnT", 0.75 if is_hdr else 0.0), ("a:lnB", 1.25 if is_hdr else 0.75)):
+                if (old := tcPr.find(qn(tag))) is not None:
+                    tcPr.remove(old)
+                ln = OxmlElement(tag)
+                if w_pt <= 0:
+                    ln.append(OxmlElement("a:noFill"))
+                else:
+                    ln.set("w", str(int(Pt(w_pt)))); ln.set("cap", "flat")
+                    ln.append(OxmlElement("a:solidFill")); ln[-1].append(OxmlElement("a:srgbClr")); ln[-1][-1].set("val", div_hex)
+                tcPr.append(ln)
+            tf = cell.text_frame
+            tf.word_wrap = True
+            p = tf.paragraphs[0]
+            p.alignment = PP_ALIGN.RIGHT if (not is_hdr and c_idx > 0 and _NUMERIC_CELL_RE.fullmatch(val_str)) else PP_ALIGN.LEFT
+            _fill_paragraph(p, val_str, fz, line_pt, _hex_to_rgb(hdr_col if is_hdr else cell_col), bold=(is_hdr or (c_idx == 0 and col_count >= 2)))
+
+
+def _style_font(font, size_pt: int, color_rgb: RGBColor) -> None:
+    font.size, font.name, font.color.rgb = Pt(size_pt), FONT_LATIN, color_rgb
+
+
+def _export_custom_chart(pptx_slide, el: CanvasElement, theme: ThemeSpec) -> None:
+    cats, series_list = list(el.chart_categories or []), list(el.chart_series or [])
+    if not cats or not series_list:
+        return
+    ctype = el.chart_type or "bar"
+    chart_data = CategoryChartData()
+    chart_data.categories = cats
+    eff_series = series_list[:1] if ctype == "donut" else series_list
+    for s in eff_series:
+        chart_data.add_series(s.name, [float(v) for v in s.values])
+
+    chart = pptx_slide.shapes.add_chart(_CHART_TYPE_MAP.get(ctype, XL_CHART_TYPE.COLUMN_CLUSTERED), Pt(el.x), Pt(el.y), Pt(el.w), Pt(el.h), chart_data).chart
+    palette = theme.chart_palette
+    chart.has_title = bool(el.chart_title and el.chart_title.strip())
+    if chart.has_title:
+        tf = chart.chart_title.text_frame
+        tf.clear()
+        _fill_paragraph(tf.paragraphs[0], el.chart_title.strip(), 14, 18, theme.title_rgb, bold=True)
+
+    chart.has_legend = len(eff_series) > 1 or ctype == "donut"
+    if chart.has_legend:
+        chart.legend.position, chart.legend.include_in_layout = XL_LEGEND_POSITION.BOTTOM, False
+        _style_font(chart.legend.font, 10, theme.muted_rgb)
+
+    plot = chart.plots[0]
+    for s_idx, (s_model, pptx_series) in enumerate(zip(eff_series, plot.series)):
+        fb = palette[s_idx % len(palette)]
+        s_rgb = _hex_to_rgb(resolve_canvas_hex(s_model.color, theme, fb) or fb)
+        if ctype == "donut":
+            for pt_idx in range(len(cats)):
+                pt = pptx_series.points[pt_idx]
+                pt.format.fill.solid()
+                pt.format.fill.fore_color.rgb = _hex_to_rgb(palette[pt_idx % len(palette)])
+        elif ctype == "line":
+            pptx_series.format.line.color.rgb, pptx_series.format.line.width, pptx_series.smooth = s_rgb, Pt(2.5), False
+        else:
+            pptx_series.format.fill.solid()
+            pptx_series.format.fill.fore_color.rgb = s_rgb
+
+    plot.has_data_labels = True if el.show_values is None else bool(el.show_values)
+    if plot.has_data_labels:
+        dl = plot.data_labels
+        _style_font(dl.font, 10, RGBColor(0xFF, 0xFF, 0xFF) if ctype == "stacked_bar" else theme.body_rgb)
+        suffix = (el.value_suffix or "").strip().replace('"', "")
+        if suffix:
+            dl.number_format = f'0.##"{suffix}"'
+        pos = {"bar": XL_DATA_LABEL_POSITION.OUTSIDE_END, "hbar": XL_DATA_LABEL_POSITION.OUTSIDE_END, "stacked_bar": XL_DATA_LABEL_POSITION.CENTER}.get(ctype)
+        if pos is not None:
+            try:
+                dl.position = pos
+            except Exception:
+                pass
+
+    if ctype != "donut":
+        for get_ax, sz, is_val in ((lambda: chart.category_axis, 10, False), (lambda: chart.value_axis, 9, True)):
+            try:
+                ax = get_ax()
+                _style_font(ax.tick_labels.font, sz, theme.muted_rgb)
+                if is_val:
+                    ax.has_major_gridlines = True
+                    ax.major_gridlines.format.line.color.rgb = theme.divider_rgb
+                    ax.format.line.fill.background()
+                else:
+                    ax.format.line.color.rgb = theme.divider_rgb
+            except Exception:
+                pass
+
+
+def _export_custom_diagram(pptx_slide, el: CanvasElement, theme: ThemeSpec, slide_bg_hex: str) -> None:
+    steps = list(el.diagram_steps or [])
+    n = len(steps)
+    if n < 2:
+        return
+    bx, by, bw, bh = float(el.x), float(el.y), float(el.w), float(el.h)
+    is_proc = (el.diagram_type or "timeline") == "process"
+    gap = (22.0 if n <= 4 else 16.0) if is_proc else (14.0 if n <= 4 else 10.0)
+    col_w = (bw - gap * (n - 1)) / n
+    title_pt, desc_pt = (14 if col_w >= 145 else 13), (12 if col_w >= 155 else 11)
+    pad_x, pad_y = (12.0 if col_w >= 135 else 9.0), (12.0 if is_proc else 11.0)
+    clean_acc = (theme.accent_hex or "").strip().lstrip("#")
+    lum = (0.2126 * int(clean_acc[0:2], 16) + 0.7152 * int(clean_acc[2:4], 16) + 0.0722 * int(clean_acc[4:6], 16)) / 255.0 if len(clean_acc) == 6 else 0.0
+    accent_fg, title_rgb, body_rgb = _hex_to_rgb("#FFFFFF" if lum < 0.62 else "#141416"), _hex_to_rgb(theme.title_hex), _hex_to_rgb(theme.body_hex)
+
+    if not is_proc:
+        track_y, node_d, card_y = by + 34.0, 16.0, by + 52.0
+        card_h = max(56.0, by + bh - card_y)
+        _add_line(pptx_slide, bx + col_w / 2.0, track_y, bx + bw - col_w / 2.0, track_y, _hex_to_rgb(theme.divider_hex), width_pt=2.0)
+
+    for idx, step in enumerate(steps):
+        cx = bx + idx * (col_w + gap)
+        lbl = (step.label or "").strip() or (f"{idx + 1:02d}" if is_proc else f"0{idx + 1}")
+        if is_proc:
+            _add_clean_autoshape(pptx_slide, MSO_SHAPE.ROUNDED_RECTANGLE, cx, by, col_w, bh, fill_hex=theme.surface_hex, border_hex=theme.divider_hex, border_w=0.75, radius_pt=12.0)
+            bw_b = min(max(34.0, sum(11.0 if ord(c) > 127 else 7.2 for c in lbl) + 16.0), max(34.0, col_w - pad_x * 2))
+            ptf = _add_clean_autoshape(pptx_slide, MSO_SHAPE.ROUNDED_RECTANGLE, cx + pad_x, by + pad_y, bw_b, 22.0, fill_hex=theme.accent_hex, radius_pt=11.0).text_frame
+            ptf.word_wrap, ptf.auto_size, ptf.vertical_anchor = False, MSO_AUTO_SIZE.NONE, MSO_ANCHOR.MIDDLE
+            ptf.margin_left, ptf.margin_right, ptf.margin_top, ptf.margin_bottom = Pt(4), Pt(4), Pt(4), Pt(2)
+            ptf.paragraphs[0].alignment = PP_ALIGN.CENTER
+            _fill_paragraph(ptf.paragraphs[0], lbl, 10, 12, accent_fg, bold=True)
+            ty, th = by + pad_y + 32.0, max(32.0, bh - pad_y * 2 - 32.0)
+            if idx < n - 1:
+                aw = max(8.0, gap - 8.0)
+                _add_clean_autoshape(pptx_slide, MSO_SHAPE.RIGHT_ARROW, cx + col_w + (gap - aw) / 2.0, by + (bh - 13.0) / 2.0, aw, 13.0, fill_hex=theme.accent_hex)
+        else:
+            ltf = _write_box(pptx_slide, cx, by, col_w, 22.0, lbl, 11, 14, _hex_to_rgb(theme.accent_hex), align=PP_ALIGN.CENTER, bold=True, pad_x=2, pad_y=1, word_wrap=False)
+            ltf.margin_bottom = Pt(0)
+            _add_clean_autoshape(pptx_slide, MSO_SHAPE.OVAL, cx + col_w / 2.0 - node_d / 2.0, track_y - node_d / 2.0, node_d, node_d, fill_hex=theme.accent_hex, border_hex=slide_bg_hex, border_w=2.0)
+            _add_clean_autoshape(pptx_slide, MSO_SHAPE.ROUNDED_RECTANGLE, cx, card_y, col_w, card_h, fill_hex=theme.surface_hex, border_hex=theme.divider_hex, border_w=0.75, radius_pt=10.0)
+            ty, th = card_y + pad_y, max(32.0, card_h - pad_y * 2)
+
+        t_str, d_str = (step.title or "").strip(), (step.desc or "").strip()
+        tf = _write_box(pptx_slide, cx + pad_x, ty, max(36.0, col_w - pad_x * 2), th, t_str, title_pt, int(round(title_pt * 1.28)), title_rgb, bold=True)
+        tf.paragraphs[0].space_after = Pt(6) if d_str else Pt(0)
+        if d_str:
+            _fill_paragraph(tf.add_paragraph(), d_str, desc_pt, int(round(desc_pt * 1.38)), body_rgb)
+
+
+def _export_custom_slide(pptx_slide, slide: Slide, theme: ThemeSpec, resolved_styles: dict[tuple[str, str], tuple[int, int, int]], resolved_images: dict[tuple[str, str], pathlib.Path]) -> None:
+    bg_hex = resolve_canvas_hex(slide.custom_bg, theme, theme.bg_hex) or theme.bg_hex
+    pptx_slide.background.fill.solid()
+    pptx_slide.background.fill.fore_color.rgb = _hex_to_rgb(bg_hex)
+
+    for el in slide.custom_elements or []:
+        if el.kind == "card":
+            rad = float(el.radius if el.radius is not None else 12.0)
+            b_hex = resolve_canvas_hex(el.border_color, theme, theme.divider_hex) if el.border_color else None
+            _add_clean_autoshape(
+                pptx_slide, MSO_SHAPE.ROUNDED_RECTANGLE if rad > 0 else MSO_SHAPE.RECTANGLE, el.x, el.y, el.w, el.h,
+                fill_hex=resolve_canvas_hex(el.fill, theme, theme.surface_hex), border_hex=b_hex,
+                border_w=float(el.border_width if el.border_width is not None else (1.0 if b_hex else 0.0)), radius_pt=rad if rad > 0 else None,
+            )
+        elif el.kind == "line":
+            col = resolve_canvas_hex(el.color, theme, theme.divider_hex) or theme.divider_hex
+            _add_line(pptx_slide, el.x, el.y, el.x + el.w, el.y + el.h, _hex_to_rgb(col), width_pt=float(el.line_width if el.line_width is not None else 1.5))
+        elif el.kind == "image":
+            img_path = resolved_images.get((slide.slide_id, f"custom:{el.id}"))
+            if img_path and el.fit == "cover":
+                pptx_slide.shapes.add_picture(io.BytesIO(_cover_image_bytes(img_path, el.w, el.h)), Pt(el.x), Pt(el.y), width=Pt(el.w), height=Pt(el.h))
+            elif img_path:
+                _add_picture_contain(pptx_slide, img_path, (el.x, el.y, el.w, el.h))
+        elif el.kind == "text":
+            sz, ln, _ = resolved_styles.get((slide.slide_id, f"custom:{el.id}"), _custom_text_style(el))
+            col = resolve_canvas_hex(el.color, theme, theme.body_hex) or theme.body_hex
+            _write_box(pptx_slide, el.x, el.y, el.w, el.h, el.text or "", sz, ln, _hex_to_rgb(col), align=_ALIGN_MAP.get(el.align or "left", PP_ALIGN.LEFT), bold=bool(el.bold), pad_x=CUSTOM_PAD_X_PT, pad_y=CUSTOM_PAD_Y_PT)
+        elif el.kind == "table":
+            _export_custom_table(pptx_slide, el, theme, bg_hex)
+        elif el.kind == "chart":
+            _export_custom_chart(pptx_slide, el, theme)
+        elif el.kind == "diagram":
+            _export_custom_diagram(pptx_slide, el, theme, bg_hex)
+
+
+def _apply_brand_overlay(pptx_slide, slide: Slide, theme: ThemeSpec, brand: dict | None, assets_dir: pathlib.Path | None) -> None:
+    if not isinstance(brand, dict) or (slide.layout == SlideLayout.COVER and not slide.custom_elements):
+        return
+    footer_text, logo_id, logo_pos = (brand.get("footer_text") or "").strip(), (brand.get("logo_asset_id") or "").strip(), brand.get("logo_position") or "top_right"
     logo_path = _resolve_image_path(logo_id, assets_dir) if logo_id else None
     if logo_path is not None:
-        if logo_pos == "bottom_left":
-            _add_picture_contain(pptx_slide, logo_path, (48, 502, 72, 24))
-        else:
-            _add_picture_contain(pptx_slide, logo_path, (840, 14, 72, 24))
-
+        _add_picture_contain(pptx_slide, logo_path, (48, 502, 72, 24) if logo_pos == "bottom_left" else (840, 14, 72, 24))
     if footer_text:
-        fx = (
-            FOOTER_X_BESIDE_LOGO_PT
-            if (logo_path is not None and logo_pos == "bottom_left")
-            else FOOTER_X_PT
-        )
-        box = pptx_slide.shapes.add_textbox(
-            Pt(fx), Pt(FOOTER_Y_PT), Pt(FOOTER_WIDTH_PT), Pt(FOOTER_HEIGHT_PT)
-        )
-        tf = box.text_frame
-        tf.word_wrap = False
-        tf.auto_size = MSO_AUTO_SIZE.NONE
-        tf.margin_left = Pt(0)
-        tf.margin_right = Pt(0)
-        tf.margin_top = Pt(0)
-        tf.margin_bottom = Pt(0)
-        p = tf.paragraphs[0]
-        p.alignment = PP_ALIGN.LEFT
-        _fill_paragraph(
-            p, footer_text, FOOTER_SIZE_PT, FOOTER_LINE_PT, theme.muted_rgb, bold=False
-        )
+        fx = FOOTER_X_BESIDE_LOGO_PT if (logo_path is not None and logo_pos == "bottom_left") else FOOTER_X_PT
+        _write_box(pptx_slide, fx, FOOTER_Y_PT, FOOTER_WIDTH_PT, FOOTER_HEIGHT_PT, footer_text, FOOTER_SIZE_PT, FOOTER_LINE_PT, theme.muted_rgb, word_wrap=False)
 
 
-def export_pptx(
-    artifact: Artifact,
-    output_path: pathlib.Path,
-    fonts: FontPair | None = None,
-    assets_dir: pathlib.Path | None = None,
-    auto_fit: bool | None = None,
-    brand: dict | None = None,
-) -> None:
-    """Validate the IR, measure every block, resolve images, and write PPTX.
+def _export_fixed_slide(ps, slide: Slide, theme: ThemeSpec, idx: int, total_slides: int, resolved_styles: dict, resolved_images: dict) -> None:
+    is_hero = slide.layout in (SlideLayout.COVER, SlideLayout.CLOSING)
+    if theme.id != "default":
+        ps.background.fill.solid()
+        ps.background.fill.fore_color.rgb = theme.cover_bg_rgb if is_hero else theme.bg_rgb
+    if theme.decorative:
+        for x1, y1, x2, y2, cattr, lw in _CHROME_LINES.get(slide.layout, _CONTENT_CHROME):
+            _add_line(ps, x1, y1, x2, y2, getattr(theme, cattr), width_pt=lw)
+    if theme.show_page_number and slide.layout != SlideLayout.COVER:
+        _write_box(ps, *BOX_PAGE_NUMBER, f"{idx + 1:02d} / {total_slides:02d}", 10, 12, theme.muted_rgb, align=PP_ALIGN.RIGHT, word_wrap=False)
 
-    Raises ValueError on invalid IR, unsupported element types (shape, or
-    unresolved image), or any measurement issue (overflow, overlong word,
-    missing glyph).  Nothing is written on failure.
-    """
+    for role, items in _group_boxes(slide):
+        if role == "image":
+            _add_picture_contain(ps, resolved_images[(slide.slide_id, items[0][0])], _box_for(slide.layout, "image"))
+            continue
+        bx, by, bw, bh = _box_for(slide.layout, role, decorative=theme.decorative)
+        sz, ln, sa = resolved_styles[(slide.slide_id, role)]
+        centered = (not theme.left_aligned_cover) if slide.layout == SlideLayout.COVER else (slide.layout == SlideLayout.CLOSING)
+        col_rgb = (theme.cover_title_rgb if is_hero else theme.title_rgb) if role == "title" else (theme.cover_body_rgb if is_hero else theme.body_rgb)
+        tf = _configure_textbox(ps, bx, by, bw, bh, pad_x=PAD_X_PT, pad_y=PAD_Y_PT)
+        for i, (_, txt) in enumerate(items):
+            p = tf.paragraphs[0] if i == 0 else tf.add_paragraph()
+            p.alignment, p.space_after = PP_ALIGN.CENTER if centered else PP_ALIGN.LEFT, Pt(sa)
+            _fill_paragraph(p, txt, sz, ln, col_rgb, bold=(role == "title" and theme.bold_title))
+            if role == "bullet":
+                pPr = p._p.get_or_add_pPr()
+                pPr.set("marL", str(int(Pt(BULLET_INDENT_PT))))
+                pPr.set("indent", str(-int(Pt(BULLET_INDENT_PT))))
+                if theme.decorative:
+                    bc = pPr.makeelement(qn("a:buClr"), {})
+                    bc.append(pPr.makeelement(qn("a:srgbClr"), {"val": theme.accent_hex.lstrip("#").upper()}))
+                    pPr.append(bc)
+                pPr.append(pPr.makeelement(qn("a:buChar"), {"char": "•"}))
+
+
+def export_pptx(artifact: Artifact, output_path: pathlib.Path, fonts: FontPair | None = None, assets_dir: pathlib.Path | None = None, auto_fit: bool | None = None, brand: dict | None = None) -> None:
+    """Validate the IR, measure every block, resolve images, and write PPTX."""
     errors = validate_ir(artifact)
     if errors:
         raise ValueError("Invalid IR:\n" + "\n".join(errors))
@@ -1576,104 +666,51 @@ def export_pptx(
         if slide.custom_elements:
             for cel in slide.custom_elements:
                 if cel.kind == "image":
-                    img_ref = (cel.image_asset_id or "").strip()
-                    img_path = _resolve_image_path(img_ref, assets_dir) if img_ref else None
-                    if img_path is None:
-                        raise ValueError(
-                            f"Slide '{slide.slide_id}', element '{cel.id}': "
-                            f"[MISSING_IMAGE] Image asset '{img_ref}' not found."
-                        )
-                    resolved_images[(slide.slide_id, f"custom:{cel.id}")] = img_path
+                    ref = (cel.image_asset_id or "").strip()
+                    p = _resolve_image_path(ref, assets_dir) if ref else None
+                    if p is None:
+                        raise ValueError(f"Slide '{slide.slide_id}', element '{cel.id}': [MISSING_IMAGE] Image asset '{ref}' not found.")
+                    resolved_images[(slide.slide_id, f"custom:{cel.id}")] = p
             continue
         for el in slide.elements:
             if el.type == "shape":
-                raise ValueError(
-                    f"Element type 'shape' is not supported by the "
-                    f"exporter yet (element '{el.element_id}', "
-                    f"slide '{slide.slide_id}')."
-                )
+                raise ValueError(f"Element type 'shape' is not supported by the exporter yet (element '{el.element_id}', slide '{slide.slide_id}').")
             if el.type == "image":
-                img_path = _resolve_image_path(el.content, assets_dir)
-                if img_path is None:
-                    if assets_dir is None:
-                        raise ValueError(
-                            f"Element type 'image' is not supported without "
-                            f"assets_dir (element '{el.element_id}', "
-                            f"slide '{slide.slide_id}')."
-                        )
+                p = _resolve_image_path(el.content, assets_dir)
+                if p is None:
                     raise ValueError(
-                        f"Slide '{slide.slide_id}', element '{el.element_id}': "
-                        f"[MISSING_IMAGE] Image asset '{el.content}' not found."
+                        f"Element type 'image' is not supported without assets_dir (element '{el.element_id}', slide '{slide.slide_id}')."
+                        if assets_dir is None else f"Slide '{slide.slide_id}', element '{el.element_id}': [MISSING_IMAGE] Image asset '{el.content}' not found."
                     )
-                resolved_images[(slide.slide_id, el.element_id)] = img_path
+                resolved_images[(slide.slide_id, el.element_id)] = p
 
     if fonts is None:
         fonts = load_fonts()
-
     from draftboard.user_library import apply_brand_to_theme
 
     theme = apply_brand_to_theme(get_theme(artifact.template_id), brand)
-
-    effective_auto_fit = artifact.auto_fit if auto_fit is None else auto_fit
     resolved_styles, measure_errors = _measure_and_resolve(
-        artifact,
-        fonts,
-        auto_fit=effective_auto_fit,
-        decorative=theme.decorative,
-        brand=brand,
+        artifact, fonts, auto_fit=artifact.auto_fit if auto_fit is None else auto_fit, decorative=theme.decorative, brand=brand
     )
     if measure_errors:
         raise ValueError("Layout check failed:\n" + "\n".join(measure_errors))
 
     prs = Presentation()
-    prs.slide_width = Pt(CANVAS_W_PT)
-    prs.slide_height = Pt(CANVAS_H_PT)
+    prs.slide_width, prs.slide_height = Pt(CANVAS_W_PT), Pt(CANVAS_H_PT)
     prs.core_properties.author = "Draftboard"
-    deck_title = ""
-    for slide in artifact.slides:
-        for el in slide.elements:
-            if el.type == "title" and el.content.strip():
-                deck_title = " ".join(el.content.split())
-                break
-        if deck_title:
-            break
-    prs.core_properties.title = deck_title or artifact.artifact_id
-    blank_layout = prs.slide_layouts[6]
-    total_slides = len(artifact.slides)
+    prs.core_properties.title = next((" ".join(el.content.split()) for s in artifact.slides for el in s.elements if el.type == "title" and el.content.strip()), artifact.artifact_id)
+    blank_layout, total_slides = prs.slide_layouts[6], len(artifact.slides)
 
     for idx, slide in enumerate(artifact.slides):
-        pptx_slide = prs.slides.add_slide(blank_layout)
+        ps = prs.slides.add_slide(blank_layout)
         if slide.custom_elements:
-            _export_custom_slide(
-                pptx_slide, slide, theme, resolved_styles, resolved_images
-            )
-            _apply_brand_overlay(pptx_slide, slide, theme, brand, assets_dir)
+            _export_custom_slide(ps, slide, theme, resolved_styles, resolved_images)
+            _apply_brand_overlay(ps, slide, theme, brand, assets_dir)
         else:
-            _apply_theme_chrome(pptx_slide, slide.layout, theme, idx, total_slides)
-            _apply_brand_overlay(pptx_slide, slide, theme, brand, assets_dir)
-
-            for role, items in _group_boxes(slide):
-                if role == "image":
-                    # Embed the first image element in this slide's image slot
-                    el_id, _ = items[0]
-                    img_path = resolved_images[(slide.slide_id, el_id)]
-                    _add_picture_contain(
-                        pptx_slide, img_path, _box_for(slide.layout, "image")
-                    )
-                else:
-                    style = resolved_styles[(slide.slide_id, role)]
-                    _add_textbox(
-                        pptx_slide,
-                        slide.layout,
-                        role,
-                        [content for _, content in items],
-                        style,
-                        theme,
-                    )
-
+            _apply_brand_overlay(ps, slide, theme, brand, assets_dir)
+            _export_fixed_slide(ps, slide, theme, idx, total_slides, resolved_styles, resolved_images)
         if slide.speaker_notes and slide.speaker_notes.strip():
-            notes_slide = pptx_slide.notes_slide
-            notes_slide.notes_text_frame.text = slide.speaker_notes.strip()
+            ps.notes_slide.notes_text_frame.text = slide.speaker_notes.strip()
 
     output_path = pathlib.Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
